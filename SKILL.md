@@ -1,0 +1,89 @@
+---
+name: computer-use
+description: Control the local Windows desktop - snapshot the UI (screenshot + UI Automation element list with numbered labels), OCR on-screen text, click/type by label, name, visible text or coordinates, draw with the mouse, launch/switch apps, wait for UI/text/screen changes. Works on the PRIMARY monitor by default (the Claude Code terminal lives on the secondary). Use when a task requires operating GUI applications.
+---
+
+# Computer Use (local Windows, no dependencies)
+
+`computer_use.ps1 <action> [args]` - PowerShell 5.1 + .NET UI Automation + Win32 `SendInput` + Windows OCR.
+`cu_native.cs` auto-compiles to `bin\cu_native.dll`.
+
+## Before you start
+1. **Which session am I in?** `(Get-Process -Id $PID).SessionId`
+   - `1` (interactive) -> call `computer_use.ps1` directly.
+   - `0` (e.g. shell over SSH) -> call `run_in_session1.ps1` with the **same args**. It talks to a resident
+     daemon (`cu_daemon.ps1`, started automatically, elevated + hidden) over a named pipe: ~30-150 ms per command.
+2. `screen_size` - resolution can change between runs; never reuse old coordinates.
+3. Display rule: work on the **primary** display (default `-Display primary`); the user's terminal is on
+   the secondary - never move, cover or click it.
+
+## Fast loop
+- **Batch** several steps in one call (stops at the first error, prints ms per step):
+  `run_in_session1.ps1 -Batch "click_text -Text '確認'" "wait_stable -Ms 600" "ocr"`
+- Prefer **text over images**: `ocr` / `click_text` / `wait_for -Condition ocr` instead of screenshot + guess.
+- Wait on **events, not sleeps**: `wait_for ...`, `wait_change`, `wait_stable`, `wait_pixel`.
+- **Isolate screenshot-heavy phases in subagents**: delegate multi-step segments sequentially (never in parallel — shared desktop/input) so screenshots stay in the subagent's context and only a brief text state/result returns.
+- Standard apps: `snapshot -Window "<title>"` -> act by `-Label n` / `-Name`.
+
+## Actions
+| action | args | notes |
+|---|---|---|
+| snapshot | `[-Window t] [-IncludeText] [-NoAnnotate]` | UIA element list, labels saved to `state\snapshot.json` |
+| find | `-Name n [-Window t] [-ControlType c]` | exact > prefix > contains |
+| screenshot | `[-Out f] [-NoGrid] [-Rect r] [-Scale 0.5] [-Jpeg]` | grid in global coords, green cross = cursor |
+| ocr | `[-Text q] [-Rect r] [-Scale 2]` | lines (or matches of q) with global centers |
+| click_text | `-Text q [-Index n] [-Rect r] [-Timeout s]` | OCR-polls until q appears, clicks it |
+| click / double_click / right_click / move | `-Label n` \| `-Name n [-Window t]` \| `-X -Y` | |
+| move_rel | `-X dx -Y dy [-Steps 10]` | relative mouse move (`SendInput` without `ABSOLUTE`), for 3D game cameras |
+| type | `-Text s [-Label/-Name/-X -Y] [-Clear] [-Enter]` | Unicode |
+| key | `-Keys "alt+f4"` | |
+| key_hold | `-Keys "w" [-Ms 500]` | holds key(s) down for `-Ms` ms before releasing |
+| drag / path / circle | `-X -Y -X2 -Y2` / `-Points "x,y;x,y"` / `-X -Y -Radius` | left button held |
+| path + hold action | `-Points ... -HoldAt i -HoldAction "key:r;wait:150;wheel:1"` | runs the action while the left button is still down, after reaching waypoint `i` (0-based; `-HoldAt 0` = right after press). Steps: `key:X`, `wheel:N`, `wait:Ms`. Use it for "drag and rotate" (e.g. press R mid-drag). Right-button is not available here. |
+| scroll | `-Amount -3 [-Label/-Name/-X -Y]` | |
+| wait_for | `-Condition window\|element\|text\|gone\|ocr\|ocr_gone -Text s [-Timeout 10]` | |
+| wait_change / wait_stable | `[-Rect r] [-Timeout s] [-Threshold 0.01]` / `+ [-Ms 500]` | thumbnail diff, ~100 ms resolution |
+| pixel / wait_pixel | `-X -Y` / `-X -Y -Color RRGGBB [-Tolerance 24] [-Not]` | |
+| launch / activate | `-Text s [-Maximize]` | `launch` accepts an app/shortcut name (resolves Desktop/Start-menu `.lnk` target `.exe` directly, then falls back to Start-menu `AppsFolder`) or a direct `.exe`/`.lnk` path; moves window to target display |
+| windows / screen_size / clipboard / wait | `-Mode get\|set -Text s` / `-Ms 500` | |
+| (all) | `-Display primary\|secondary\|all\|<index>` | default primary |
+
+Daemon: `run_in_session1.ps1 -Daemon status|start|stop|restart` (**restart after editing `cu_native.cs`**);
+log in `state\daemon.log`.
+
+## Rules of thumb
+- Coordinates are **global** physical pixels; use grid labels / element list / OCR centers, not pixels of a scaled image.
+- `-Text`/`-Window` match **substrings** - pass the full window title, or you may hit the terminal.
+- OCR: matching ignores spaces/case (CJK comes back as "開 始"); ~0.5 s full screen, ~0.15 s with `-Rect`;
+  small text is weak -> `-Rect` + `-Scale 2`. Language = installed Windows OCR language.
+- Canvas / game content is pixels, invisible to UIA - use OCR or a screenshot.
+- **A screenshot is how you judge state.** Do not script a fixed sequence of clicks; look, decide, act.
+  OCR text is for locating a target you already saw, not for telling what screen you are on (mid-animation
+  frames give wrong text/positions, and expected text may simply be absent).
+- `wait_stable` / `wait_change` only make sense on a **mostly still** screen (desktop, dialogs, menus).
+  Animated content (game worlds, login backgrounds) never settles and always "changes" - so `wait_stable`
+  times out and `wait_change` cannot prove a UI opened. There, wait on text (`wait_for -Condition ocr`)
+  or a pixel (`wait_pixel`), or just screenshot and look.
+- `activate` before `key`/`type`: a keystroke sent to a non-foreground window is lost, and re-sending it
+  can toggle a panel back closed.
+- Input silently ignored = **UIPI** (elevated foreground window, non-elevated sender). The daemon runs elevated.
+- **Elevated apps / game launchers (UAC)**: do **not** click desktop or Start-menu icons (spawning via `explorer.exe` triggers a UAC Secure Desktop prompt and hangs). Use `launch -Text "<shortcut-name-or-exe>"` through the elevated daemon — it resolves the Desktop/Start-menu `.lnk` target `.exe` and starts it directly without hardcoding install paths.
+- PowerShell `[Math]::Min(1, $x)` picks the int overload - use `1.0`.
+- `-Rect` is `x,y,width,height` (not x2,y2).
+- In `-Batch` strings quote comma args: `"ocr -Rect '0,0,800,600'"` (unquoted -> argument conversion error).
+- The daemon serves one command at a time: while a long `wait_for` runs, other calls fail with
+  "daemon did not come up". Keep long waits ≤ ~170 s per call (shell calls >180 s get backgrounded) or wait for them to finish.
+- Only one display detected -> `DisplaySwitch.exe /extend`.
+
+## Iterating on this skill
+Any session or agent may modify this skill (`computer_use.ps1`, `cu_daemon.ps1`, `run_in_session1.ps1`, this file)
+when a task needs a missing primitive. Keep changes small and backward compatible, test them with `tests\`,
+and record the change here in the actions table. `cu_native.cs` changes need `run_in_session1.ps1 -Daemon restart`;
+`computer_use.ps1` changes take effect on the next call.
+
+## App-specific notes
+Not here. Keep them in `apps\<app>\CLAUDE.md` and read that file first.
+
+## Files
+`computer_use.ps1`, `cu_native.cs`, `run_in_session1.ps1` (client), `cu_daemon.ps1` (Session-1 server),
+`apps\` (app-specific guides & scripts), `bin\`, `state\`, `screenshots\`, `tests\`.

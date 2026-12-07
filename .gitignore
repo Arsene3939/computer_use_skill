@@ -1,0 +1,22 @@
+# 圖片（截圖、測試輸出等）
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.gif
+
+# computer_use_skill 執行期產物
+screenshots/
+state/
+# cu_native.dll 由 cu_native.cs 自動編譯
+bin/
+mcp_test/out/
+mcp_test/out_snapshot*.txt
+
+# 日誌與暫存
+*.log
+*.tmp
+
+# Claude Code 本機狀態
+.claude/scheduled_tasks.lock
+.claude/settings.local.json
