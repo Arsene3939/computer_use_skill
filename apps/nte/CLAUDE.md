@@ -1,6 +1,6 @@
 # 異環 (NTE) 操作經驗
 
-工具與 UAC 啟動規範見 `..\..\SKILL.md`。
+工具與 UAC 啟動規範見 `..\..\SKILL.md`；個人每日範圍與收尾習慣見 `..\..\local\preference.md`。前提：1920×1080、繁體中文遊戲介面。
 
 ## 啟動與登入
 - **啟動方式**：透過提權 daemon 執行 `launch -Text 'NTEGlobalLauncher'`（自動解析桌面／開始功能表捷徑指向的 `.exe`，勿點擊桌面圖示）。
@@ -51,4 +51,4 @@
   - **OCR 陷阱**：此介面字體常將 `1` 辨識為 `7`、`3` 辨識為 `5`，解析分數與體力時需留意。
 
 ## 收尾
-- **任務結束後關掉遊戲**（使用者要求）：`activate -Text NTE` → `alt+f4` 關閉遊戲（無確認框；視窗立即消失，`HTGame` 程序約 10–30 s 後才結束）。啟動器 `NTEGlobalGame` 無可見視窗、留在背景，直接 `Stop-Process -Name NTEGlobalGame` 即可。
+- 關閉遊戲方式：`activate -Text NTE` → `alt+f4` 關閉遊戲（無確認框；視窗立即消失，`HTGame` 程序約 10–30 s 後才結束）。啟動器 `NTEGlobalGame` 無可見視窗、留在背景，可直接 `Stop-Process -Name NTEGlobalGame`（是否關閉依 `local\preference.md`）。

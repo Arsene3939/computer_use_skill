@@ -1,6 +1,6 @@
 ---
 name: computer-use
-description: Control the local Windows desktop - snapshot the UI (screenshot + UI Automation element list with numbered labels), OCR on-screen text, click/type by label, name, visible text or coordinates, draw with the mouse, launch/switch apps, wait for UI/text/screen changes. Works on the PRIMARY monitor by default (the Claude Code terminal lives on the secondary). Use when a task requires operating GUI applications.
+description: Control the local Windows desktop - snapshot the UI (screenshot + UI Automation element list with numbered labels), OCR on-screen text, click/type by label, name, visible text or coordinates, draw with the mouse, launch/switch apps, wait for UI/text/screen changes. Works on the PRIMARY monitor by default. Use when a task requires operating GUI applications.
 ---
 
 # Computer Use (local Windows, no dependencies)
@@ -14,8 +14,9 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
    - `0` (e.g. shell over SSH) -> call `run_in_session1.ps1` with the **same args**. It talks to a resident
      daemon (`cu_daemon.ps1`, started automatically, elevated + hidden) over a named pipe: ~30-150 ms per command.
 2. `screen_size` - resolution can change between runs; never reuse old coordinates.
-3. Display rule: work on the **primary** display (default `-Display primary`); the user's terminal is on
-   the secondary - never move, cover or click it.
+3. Check `local\preference.md` (if present) for user-specific display rules (e.g., which display is
+   reserved for the terminal and must not be touched), accounts, and habits. Default target display
+   is `-Display primary`.
 
 ## Fast loop
 - **Batch** several steps in one call (stops at the first error, prints ms per step):
@@ -81,9 +82,11 @@ when a task needs a missing primitive. Keep changes small and backward compatibl
 and record the change here in the actions table. `cu_native.cs` changes need `run_in_session1.ps1 -Daemon restart`;
 `computer_use.ps1` changes take effect on the next call.
 
-## App-specific notes
-Not here. Keep them in `apps\<app>\CLAUDE.md` and read that file first.
+## App-specific notes & personal preferences
+- Generic app guides: `apps\<app>\CLAUDE.md` (read before operating an app).
+- Personal preferences (monitor layout, accounts, habits): `local\preference.md` (gitignored).
 
 ## Files
 `computer_use.ps1`, `cu_native.cs`, `run_in_session1.ps1` (client), `cu_daemon.ps1` (Session-1 server),
-`apps\` (app-specific guides & scripts), `bin\`, `state\`, `screenshots\`, `tests\`.
+`apps\` (app-specific guides & scripts), `local\preference.md` (gitignored personal preferences),
+`bin\`, `state\`, `screenshots\`, `tests\`.

@@ -1,0 +1,121 @@
+# Computer Use Skill (Windows)
+
+無外部相依的本機 Windows 桌面自動化工具組（PowerShell 5.1 + .NET UI Automation + Win32 `SendInput` + Windows OCR），設計給 Claude Code、Gemini (Antigravity)、Codex 等 Agent 透過 CLI 呼叫使用，並附帶各 App／遊戲的通用操作指南與腳本。
+
+## 目錄結構
+
+```text
+computer_use_skill/
+├─ SKILL.md                 # 核心工具規格與 Agent 使用手冊
+├─ AGENTS.md                # 專案層級指引（指向 SKILL.md、local\preference.md 與 apps\）
+├─ computer_use.ps1         # 核心自動化 CLI（截圖、UIA snapshot、OCR、鍵鼠、視窗管理）
+├─ cu_native.cs             # C# 原生層（自動編譯快取至 bin\cu_native.dll）
+├─ cu_daemon.ps1            # Session 1 常駐提權伺服器（Named Pipe \\.\pipe\cu_daemon）
+├─ run_in_session1.ps1      # Daemon 客戶端（支援從 SSH / Session 0 跨 Session 操控桌面）
+├─ install.ps1              # 一鍵建立各 Agent skill Junction 並初始化 local\preference.md
+├─ preference.example.md    # 個人偏好範本
+├─ apps/                    # 各 App／遊戲的通用操作指南與腳本（不含個人帳號資訊）
+│  ├─ honkai_star_rail/
+│  ├─ hoyoplay/
+│  ├─ mspaint/
+│  ├─ nte/
+│  └─ wuthering_waves/
+├─ local/                   # [gitignored] 個人偏好檔 local\preference.md（可在此獨立 git init 追蹤）
+├─ tests/                   # 手動環境診斷腳本（UIA、輸入、解析度等）
+└─ roadmap.md               # 後續改良規劃
+```
+
+## 環境需求
+
+- **Windows 10 / 11**（內建 Windows PowerShell 5.1 與 .NET Framework，無需額外安裝套件）
+- **Windows OCR 語言包**：需安裝與目標介面相同的語言包（例如操作繁體中文遊戲需有繁體中文 OCR）
+- **管理員權限（首次啟動 Daemon）**：透過 `run_in_session1.ps1` 啟動常駐 daemon 時，會註冊一個 `RunLevel Highest` 的工作排程任務（`ClaudeComputerUse_Daemon`），以便在 UAC 提權視窗（如遊戲啟動器）前台時仍可送出鍵鼠輸入（繞過 UIPI）
+- 若系統預設封鎖 PowerShell 腳本執行，請以 `-ExecutionPolicy Bypass` 執行（所有指令範例皆已附上）
+
+> **安全提醒**：`cu_daemon.ps1` 以管理員權限常駐並執行 pipe 傳入的命令（Pipe ACL 僅允許當前使用者連線），請僅於個人信任環境使用。
+
+## 快速安裝
+
+### 1. 下載專案並執行安裝腳本
+
+```powershell
+git clone <repo-url> computer_use_skill
+cd computer_use_skill
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+`install.ps1` 會做兩件事（可重複執行）：
+1. 建立 Directory Junction，將本專案連結至以下 Agent skill 路徑（不需系統管理員權限）：
+   - `~/.claude/skills/computer-use`
+   - `~/.gemini/config/skills/computer-use`
+   - `~/.codex/skills/computer-use`
+2. 若尚未存在 `local\preference.md`，自動從 `preference.example.md` 複製一份。
+
+若只安裝特定 Agent，可指定參數：
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Agents claude,gemini
+```
+
+### 2. 填寫個人偏好 `local\preference.md`
+
+編輯 `local\preference.md`，填入你的螢幕配置（例如雙螢幕是否保留副螢幕給終端機）、個人遊戲帳號／伺服器清單、預設刷本路線與收尾習慣。
+
+> `local/` 已列入 `.gitignore`，不會被推上共用 repo。若你想在本地以 Git 追蹤自己的 `preference.md`，可直接進 `local\` 獨立執行 `git init`（亦可推到你自己的私人備份 repo）。
+
+### 3. 在各 Agent 的全域指令檔加入指標
+
+請將 `<path-to-repo>` 換成你的實際 clone 路徑：
+
+- **Claude Code**（`~/.claude/CLAUDE.md`）：
+  ```markdown
+  ## Computer use / desktop automation (Windows)
+  - Tool: `<path-to-repo>\` - before operating any GUI app, read `SKILL.md` and
+    `local\preference.md` (incl. using `run_in_session1.ps1` when running over SSH / Session 0).
+  - App-specific guides live in `<path-to-repo>\apps\<app>\CLAUDE.md`; read before operating an app.
+  ```
+- **Gemini / Antigravity**（`~/.gemini/config/GEMINI.md`）：
+  ```markdown
+  ## Computer use / desktop automation (Windows)
+  - Tool: `<path-to-repo>\` - before operating any GUI app, read `SKILL.md` and
+    `local\preference.md`. Use `run_in_session1.ps1` when `(Get-Process -Id $PID).SessionId` is `0`,
+    and run with `BypassSandbox: true` (sandbox cannot reach desktop or `\\.\pipe\cu_daemon`).
+  - App-specific guides live in `<path-to-repo>\apps\<app>\CLAUDE.md`; read before operating an app.
+  ```
+- **Codex**（`~/.codex/AGENTS.md`）：
+  ```markdown
+  ## Computer use / desktop automation (Windows)
+  - Tool: `<path-to-repo>\` (also linked at `~/.codex/skills/computer-use/SKILL.md`) - before
+    operating any GUI app, read `SKILL.md` and `local\preference.md` (use `run_in_session1.ps1`
+    when in Session 0 / over SSH).
+  - App-specific guides live in `<path-to-repo>\apps\<app>\CLAUDE.md`; read before operating an app.
+  ```
+
+### 4. 驗證安裝
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 screen_size
+```
+
+成功回傳螢幕解析度列表即代表 daemon 與原生層編譯正常。
+
+## 日常更新
+
+由於各 Agent 的 skill 目錄是透過 Directory Junction 直接指向本 repo，平常更新只需：
+
+```powershell
+git pull
+```
+
+- **只改了 `SKILL.md`、`apps/`、`computer_use.ps1`**：立刻生效，無需重啟。
+- **改了 `cu_daemon.ps1` 或 `cu_native.cs`**：若當下未重開機且 daemon 正在背景執行，請重啟一次 daemon 讓新版程式與重編的 DLL 立即生效（不手動重啟的話，下次重開機後首次呼叫也會自動載入最新版）：
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 -Daemon restart
+  ```
+
+## 協作與發 PR 規範
+
+1. **個人資訊勿進共用檔**：UID、帳號 email、個人多帳清單、雙螢幕配置等一律寫在 `local\preference.md`；`apps\<app>\CLAUDE.md` 只記錄所有使用者通用的 UI 避坑、流程與腳本說明。
+2. **含中文的 `.ps1` 須保留 UTF-8 with BOM**：Windows PowerShell 5.1 讀取無 BOM 的 UTF-8 腳本會以系統預設編碼（如 Big5）誤讀中文字串（影響視窗標題比對與 OCR 關鍵字）。編輯 `apps\` 下的腳本時請保留 UTF-8 with BOM 與 CRLF 換行（`.gitattributes` 已設定 `*.ps1` 為 CRLF）。
+3. **腳本定位請用相對路徑**：新增 `apps\<app>\*.ps1` 時，請以 `$PSScriptRoot` 相對定位 `run_in_session1.ps1`，勿寫死絕對路徑。
+4. **標註環境前提**：遊戲腳本與參考座標若依賴特定解析度或語言（目前多為 1920×1080、繁體中文介面），請在該 `CLAUDE.md` 開頭註明。
+5. **變更核心功能同步更新 `SKILL.md`**：新增或修改 `computer_use.ps1` 動作與參數時，請同步更新 `SKILL.md` 的 Actions 表格。

@@ -17,6 +17,9 @@ mcp_test/out_snapshot*.txt
 *.log
 *.tmp
 
+# 個人偏好與本機設定（可在 local/ 內獨立 git init 追蹤）
+local/
+
 # Claude Code 本機狀態
 .claude/scheduled_tasks.lock
 .claude/settings.local.json

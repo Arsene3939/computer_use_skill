@@ -70,7 +70,7 @@ param(
   [ValidateSet('get', 'set')]
   [string]$Mode = 'get',
   [int]$Steps = 20,
-  # Which display to work on: primary (default - the user's terminal now lives on the secondary display), secondary, all, or an index (0 = primary)
+  # Which display to work on: primary (default), secondary, all, or an index (0 = primary)
   [string]$Display = 'primary'
 )
 

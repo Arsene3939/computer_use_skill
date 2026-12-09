@@ -1,21 +1,22 @@
 # Project instructions
 
-This project (`D:\program_file\computer_use_skill`) contains Windows desktop automation tools and
+This repository contains Windows desktop automation tools (`computer-use` skill) and
 app-specific operational guides.
 
-## Skills
-- `computer-use` (`SKILL.md`, also linked at `~/.codex/skills/computer-use`,
-  `~/.gemini/config/skills/computer-use`, and `~/.claude/skills/computer-use`):
-  Local Windows desktop automation via PowerShell 5.1, UI Automation, Win32 `SendInput`, and
-  Windows OCR. Read `SKILL.md` before automating any GUI app.
+## Before operating any GUI app
+1. Read `SKILL.md` (also linked at `~/.codex/skills/computer-use`,
+   `~/.gemini/config/skills/computer-use`, and `~/.claude/skills/computer-use` via `install.ps1`).
+2. Read `local\preference.md` if present — it holds user-specific display rules, accounts,
+   daily routes, and wrap-up habits (gitignored; copy from `preference.example.md`).
+3. Read the corresponding app guide in `apps\<app>\CLAUDE.md`:
+   - `apps\honkai_star_rail\CLAUDE.md` — 崩壞：星穹鐵道 (Honkai: Star Rail)
+   - `apps\hoyoplay\CLAUDE.md` — HoYoPlay 啟動器
+   - `apps\mspaint\CLAUDE.md` — 小畫家 (MS Paint, Windows 11)
+   - `apps\nte\CLAUDE.md` — 異環 (NTE)
+   - `apps\wuthering_waves\CLAUDE.md` — 鳴潮 (Wuthering Waves)
 
-## App-specific guides
-Before operating an app or game, read its guide in `apps\<app>\CLAUDE.md`:
-- `apps\honkai_star_rail\CLAUDE.md` — 崩壞：星穹鐵道 (Honkai: Star Rail)
-- `apps\hoyoplay\CLAUDE.md` — HoYoPlay 啟動器
-- `apps\mspaint\CLAUDE.md` — 小畫家 (MS Paint, Windows 11)
-- `apps\nte\CLAUDE.md` — 異環 (NTE)
-- `apps\wuthering_waves\CLAUDE.md` — 鳴潮 (Wuthering Waves)
-
-When new app-specific learnings are discovered, record them in the corresponding
-`apps\<app>\CLAUDE.md` so Claude Code, Gemini, and Codex stay in sync.
+## Maintenance rules
+- Keep generic UI/mechanics/script learnings in `apps\<app>\CLAUDE.md` so Claude Code, Gemini,
+  and Codex stay in sync.
+- Keep personal account details, UIDs, display setups, and personal routines in
+  `local\preference.md` — never commit personal data into shared guides.
