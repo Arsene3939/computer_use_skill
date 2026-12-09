@@ -90,13 +90,53 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Agents claude
   - App-specific guides live in `<path-to-repo>\apps\<app>\CLAUDE.md`; read before operating an app.
   ```
 
-### 4. 驗證安裝
+### 4. 啟動 Daemon 並驗證
+
+> **重要**：由於遊戲啟動器等 UAC 提權程式會受 Windows UIPI 保護（非提權進程送出的鍵鼠輸入會被靜默忽略），且從 SSH（Session 0）無法直接接觸互動桌面（Session 1），**請務必以系統管理員權限手動啟動 daemon，或加入 Windows 工作排程器以最高權限執行**。
+
+以下兩種方式擇一即可：
+
+#### 方式 A：手動以系統管理員權限啟動
+在本機桌面以**系統管理員身分**開啟 PowerShell，切至本專案目錄執行：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 screen_size
+# 背景隱藏啟動（會透過工作排程器註冊並啟動 ClaudeComputerUse_Daemon）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 -Daemon start
 ```
 
-成功回傳螢幕解析度列表即代表 daemon 與原生層編譯正常。
+或直接以管理員 PowerShell 執行 daemon 本體（保持該視窗開啟即可）：
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\cu_daemon.ps1
+```
+
+#### 方式 B：加入工作排程器（登入時自動以最高權限背景啟動，推薦）
+若希望開機登入後自動常駐、平時直接從一般權限終端機或 SSH 連線就能使用，可用**系統管理員 PowerShell** 執行以下指令建立登入排程（在專案目錄下執行）：
+
+```powershell
+$repo = (Get-Location).Path
+$action = New-ScheduledTaskAction -Execute 'conhost.exe' -WorkingDirectory $repo `
+  -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$repo\cu_daemon.ps1`""
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+  -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName 'ComputerUse_Daemon_Logon' -Action $action -Trigger $trigger `
+  -Settings $settings -User $env:USERNAME -RunLevel Highest -Force
+Start-ScheduledTask -TaskName 'ComputerUse_Daemon_Logon'
+```
+
+> 若改由「工作排程器（Task Scheduler）」介面手動建立，關鍵設定為：**僅在使用者登入時執行**、勾選**以最高權限執行**、觸發程序選**登入時**、動作執行 `conhost.exe` 並帶入上述 `--headless powershell.exe ...` 參數（使用獨立名稱 `ComputerUse_Daemon_Logon` 可避免日後執行 `run_in_session1.ps1 -Daemon restart` 時覆蓋掉登入觸發條件）。
+
+#### 驗證與常用管理指令
+
+```powershell
+# 確認 daemon 狀態與螢幕解析度（成功回傳顯示器列表即代表正常）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 -Daemon status
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 screen_size
+
+# 其他管理指令（重啟需管理員權限或已註冊的提權排程任務；日誌位於 state\daemon.log）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 -Daemon stop
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 -Daemon restart
+```
 
 ## 日常更新
 
