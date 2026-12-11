@@ -57,6 +57,8 @@ param(
   [string]$Rect,
   # screenshot: resize factor (0.5 = half size); ocr: upscale factor for small text (e.g. 2)
   [double]$Scale = 1,
+  # ocr / click_text / wait_for(ocr): Windows OCR language tag prefix (e.g. 'ja', 'zh-Hant'); empty = user profile default
+  [string]$Lang,
   [switch]$Jpeg,
   # click_text: which match to use (1 = first, top-to-bottom)
   [int]$Index = 1,
@@ -278,23 +280,39 @@ function Save-Screen([string]$prefix, [scriptblock]$draw) {
   return $file
 }
 
-# ---------- OCR (Windows.Media.Ocr, built in; engine cached per process, e.g. in the daemon) ----------
-function Initialize-Ocr {
-  if ($global:CU_OcrEngine) { return }
-  Add-Type -AssemblyName System.Runtime.WindowsRuntime
-  $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
-  $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
-  $null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]
-  $global:CU_AsTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } |
-    Select-Object -First 1
-  $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-  if (-not $eng) {
-    $lang = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Select-Object -First 1
-    if ($lang) { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang) }
+# ---------- OCR (Windows.Media.Ocr, built in; engines cached per language in the daemon) ----------
+function Initialize-Ocr([string]$langTag = '') {
+  if (-not $global:CU_OcrEngines) {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+    $null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]
+    $global:CU_AsTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+      $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } |
+      Select-Object -First 1
+    $global:CU_OcrEngines = @{}
+  }
+  $key = if ($langTag) { $langTag.ToLower() } else { '' }
+  if ($global:CU_OcrEngines.ContainsKey($key)) { return $global:CU_OcrEngines[$key] }
+  $eng = $null
+  if ($key) {
+    $avail = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages)
+    $match = $avail | Where-Object { $_.LanguageTag.ToLower() -eq $key -or $_.LanguageTag.ToLower().StartsWith("$key-") } | Select-Object -First 1
+    if (-not $match) {
+      $list = ($avail | ForEach-Object LanguageTag) -join ', '
+      throw "Windows OCR language '$langTag' not installed (available: $list)."
+    }
+    $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($match)
+  } else {
+    $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    if (-not $eng) {
+      $lang = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Select-Object -First 1
+      if ($lang) { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang) }
+    }
   }
   if (-not $eng) { throw 'No Windows OCR language installed (Settings > Language > add a language with OCR).' }
-  $global:CU_OcrEngine = $eng
+  $global:CU_OcrEngines[$key] = $eng
+  return $eng
 }
 function Wait-WinRT($op, [type]$t) {
   $task = $global:CU_AsTask.MakeGenericMethod($t).Invoke($null, @($op))
@@ -304,7 +322,7 @@ function Wait-WinRT($op, [type]$t) {
 
 # OCR the capture area -> lines: Text, Norm (no whitespace, lower-case), Words (Norm text + GLOBAL rect)
 function Get-OcrLines {
-  Initialize-Ocr
+  $eng = Initialize-Ocr $Lang
   $bmp = Get-ScreenBitmap $cap
   $f = if ($Scale -gt 1) { $Scale } else { 1 }
   if ($f -ne 1) { $big = Resize-Bitmap $bmp $f; $bmp.Dispose(); $bmp = $big }
@@ -313,7 +331,7 @@ function Get-OcrLines {
   $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
   $dec = Wait-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
   $sb = Wait-WinRT ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-  $res = Wait-WinRT ($global:CU_OcrEngine.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
+  $res = Wait-WinRT ($eng.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
   $sb.Dispose(); $ms.Dispose()
   foreach ($line in $res.Lines) {
     $words = @(foreach ($wd in $line.Words) {

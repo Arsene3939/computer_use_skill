@@ -4,6 +4,8 @@
 *.jpeg
 *.bmp
 *.gif
+# app 腳本用的比對範本要進版控
+!apps/*/templates/*.png
 
 # computer_use_skill 執行期產物
 screenshots/
@@ -23,3 +25,6 @@ local/
 # Claude Code 本機狀態
 .claude/scheduled_tasks.lock
 .claude/settings.local.json
+
+# Python
+__pycache__/
