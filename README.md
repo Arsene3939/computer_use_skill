@@ -19,6 +19,7 @@ computer_use_skill/
 │  ├─ hoyoplay/
 │  ├─ mspaint/
 │  ├─ nte/
+│  ├─ stella_sora/
 │  └─ wuthering_waves/
 ├─ local/                   # [gitignored] 個人偏好檔 local\preference.md（可在此獨立 git init 追蹤）
 ├─ tests/                   # 手動環境診斷腳本（UIA、輸入、解析度等）

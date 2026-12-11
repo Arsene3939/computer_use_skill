@@ -13,6 +13,7 @@ app-specific operational guides.
    - `apps\hoyoplay\CLAUDE.md` — HoYoPlay 啟動器
    - `apps\mspaint\CLAUDE.md` — 小畫家 (MS Paint, Windows 11)
    - `apps\nte\CLAUDE.md` — 異環 (NTE)
+   - `apps\stella_sora\CLAUDE.md` — ステラソラ／星塔旅人 (Stella Sora，LDPlayer 雙開)
    - `apps\wuthering_waves\CLAUDE.md` — 鳴潮 (Wuthering Waves)
 
 ## Maintenance rules
