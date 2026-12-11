@@ -17,6 +17,21 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
 3. Check `local\preference.md` (if present) for user-specific display rules (e.g., which display is
    reserved for the terminal and must not be touched), accounts, and habits. Default target display
    is `-Display primary`.
+4. `task_timer.ps1 -Start "<task>"` - starts the run timer and snapshots usage (see *Wrap-up report*).
+
+## Wrap-up report (every task)
+- Mark phases as you go: `task_timer.ps1 -Phase "<name>"` (ends the previous phase).
+- When the task ends (done, aborted or blocked), run `task_timer.ps1 -End` and include its output in the
+  final reply: **time per phase + total**, and **subscription usage consumed: 5h and weekly % (start -> end)**.
+- Usage comes from `state\usage.json`, written by `statusline_usage.ps1` set as Claude Code's `statusLine`
+  (it only updates when the status line refreshes, so it trails by a turn). Not available (API-key auth,
+  no status line) -> report usage as N/A and say why; never guess the numbers.
+- **Other agents (Codex, Gemini, ...)**: the first time you read this rule, if your agent has no entry in the
+  list below, design your own way to read your plan's usage (e.g. a CLI/status command, a local log or
+  cache file, a status-line hook), make it write the same `state\usage.json` shape
+  (`{ts, five_hour:{used_percentage,resets_at}, seven_day:{...}}`, mapping your windows to the closest ones),
+  test it, then add your entry below. If no reliable source exists, add an entry saying so (usage = N/A).
+  - Claude Code: `statusline_usage.ps1` as `statusLine` in `~/.claude/settings.json`.
 
 ## Fast loop
 - **Batch** several steps in one call (stops at the first error, prints ms per step):
@@ -32,8 +47,8 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
 | snapshot | `[-Window t] [-IncludeText] [-NoAnnotate]` | UIA element list, labels saved to `state\snapshot.json` |
 | find | `-Name n [-Window t] [-ControlType c]` | exact > prefix > contains |
 | screenshot | `[-Out f] [-NoGrid] [-Rect r] [-Scale 0.5] [-Jpeg]` | grid in global coords, green cross = cursor |
-| ocr | `[-Text q] [-Rect r] [-Scale 2]` | lines (or matches of q) with global centers |
-| click_text | `-Text q [-Index n] [-Rect r] [-Timeout s]` | OCR-polls until q appears, clicks it |
+| ocr | `[-Text q] [-Rect r] [-Scale 2] [-Lang ja]` | lines (or matches of q) with global centers; `-Lang` picks an installed Windows OCR language |
+| click_text | `-Text q [-Index n] [-Rect r] [-Timeout s] [-Lang ja]` | OCR-polls until q appears, clicks it |
 | click / double_click / right_click / move | `-Label n` \| `-Name n [-Window t]` \| `-X -Y` | |
 | move_rel | `-X dx -Y dy [-Steps 10]` | relative mouse move (`SendInput` without `ABSOLUTE`), for 3D game cameras |
 | type | `-Text s [-Label/-Name/-X -Y] [-Clear] [-Enter]` | Unicode |
@@ -88,5 +103,6 @@ and record the change here in the actions table. `cu_native.cs` changes need `ru
 
 ## Files
 `computer_use.ps1`, `cu_native.cs`, `run_in_session1.ps1` (client), `cu_daemon.ps1` (Session-1 server),
+`task_timer.ps1` + `statusline_usage.ps1` (wrap-up report),
 `apps\` (app-specific guides & scripts), `local\preference.md` (gitignored personal preferences),
 `bin\`, `state\`, `screenshots\`, `tests\`.
