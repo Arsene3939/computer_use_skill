@@ -13,6 +13,8 @@ Protocol (UTF-8 JSON lines over stdin/stdout):
 """
 
 import argparse
+import base64
+import io
 import json
 import sys
 
@@ -126,13 +128,26 @@ def main():
         if req.get("cmd") == "quit":
             break
 
-        path = req.get("path", "")
-        if not path:
-            print(json.dumps({"lines": []}, ensure_ascii=False), flush=True)
-            continue
+        img_input = None
+        png_b64 = req.get("png_b64", "")
+        if png_b64:
+            try:
+                from PIL import Image
+                import numpy as np
+                raw_bytes = base64.b64decode(png_b64)
+                img_input = np.array(Image.open(io.BytesIO(raw_bytes)).convert("RGB"))
+            except Exception as exc:
+                print(json.dumps({"error": f"bad png_b64: {exc}"}, ensure_ascii=False), flush=True)
+                continue
+        else:
+            path = req.get("path", "")
+            if not path:
+                print(json.dumps({"lines": []}, ensure_ascii=False), flush=True)
+                continue
+            img_input = path
 
         try:
-            lines = _run_ocr(kind, engine, path)
+            lines = _run_ocr(kind, engine, img_input)
             print(json.dumps({"lines": lines}, ensure_ascii=False), flush=True)
         except Exception as exc:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False), flush=True)

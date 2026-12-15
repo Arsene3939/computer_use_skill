@@ -518,6 +518,28 @@ public static class OneOcr {
     return null;
   }
 
+  private static string StageIfWindowsApps(string dir) {
+    if (string.IsNullOrEmpty(dir) || dir.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) < 0)
+      return dir;
+    try {
+      string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+      if (string.IsNullOrEmpty(home)) return dir;
+      string cacheDir = Path.Combine(home, ".config", "oneocr");
+      Directory.CreateDirectory(cacheDir);
+      string[] files = new string[] { "oneocr.dll", "oneocr.onemodel", "onnxruntime.dll" };
+      foreach (string f in files) {
+        string src = Path.Combine(dir, f);
+        string dst = Path.Combine(cacheDir, f);
+        if (!File.Exists(src)) continue;
+        bool needCopy = !File.Exists(dst) || (new FileInfo(src).Length != new FileInfo(dst).Length);
+        if (needCopy) File.Copy(src, dst, true);
+      }
+      if (File.Exists(Path.Combine(cacheDir, "oneocr.dll")) && File.Exists(Path.Combine(cacheDir, "oneocr.onemodel")))
+        return cacheDir;
+    } catch { }
+    return dir;
+  }
+
   public static bool Init(string rootDir) {
     lock (_lock) {
       if (_attempted) return _ready;
@@ -527,6 +549,7 @@ public static class OneOcr {
         _lastError = "oneocr.dll / oneocr.onemodel not found (checked ocr/oneocr, ~/.config/oneocr, ScreenSketch)";
         return false;
       }
+      dir = StageIfWindowsApps(dir);
       string dllPath = Path.Combine(dir, "oneocr.dll");
       string modelPath = Path.Combine(dir, "oneocr.onemodel");
 
