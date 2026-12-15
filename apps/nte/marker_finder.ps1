@@ -102,11 +102,52 @@ function Wait-NteWinRT($op, [type]$t) {
   $task = $script:NteAsTask.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(-1) | Out-Null; return $task.Result
 }
 
+function Try-NteOneOcr {
+  if ($script:NteOneOcrChecked) { return $script:NteOneOcrReady }
+  $script:NteOneOcrChecked = $true
+  $script:NteOneOcrReady = $false
+  try {
+    $rootDir = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    if (-not ('CU.OneOcr' -as [type])) {
+      $dll = Join-Path $rootDir 'bin\cu_native.dll'
+      if (Test-Path $dll) { Add-Type -Path $dll }
+    }
+    if (('CU.OneOcr' -as [type]) -and [CU.OneOcr]::Init($rootDir)) {
+      $script:NteOneOcrReady = $true
+    } elseif ('CU.OneOcr' -as [type]) {
+      [Console]::Error.WriteLine("[OCR FALLBACK] NTE marker_finder: OneOCR unavailable ($([CU.OneOcr]::LastError)); using Windows.Media.Ocr")
+    }
+  } catch { }
+  return $script:NteOneOcrReady
+}
+
 function Read-NteDistance([string]$png, [int]$ix, [int]$iy) {
-  Initialize-NteOcr
-  if (-not $script:NteOcr) { return $null }
   Add-Type -AssemblyName System.Drawing
   $src = [Drawing.Bitmap]::FromFile($png)
+  if (Try-NteOneOcr) {
+    try {
+      $k = $src.Height / 1080.0
+      $w = [int](70 * $k); $h = [int](30 * $k)
+      $x0 = [math]::Max(0, $ix - [int]($w / 2)); $y0 = [math]::Max(0, $iy - [int](50 * $k))
+      $w = [math]::Min($w, $src.Width - $x0); $h = [math]::Min($h, $src.Height - $y0)
+      $rect = New-Object Drawing.Rectangle $x0, $y0, $w, $h
+      $crop = $src.Clone($rect, $src.PixelFormat)
+      try {
+        $lines = [CU.OneOcr]::Recognize($crop)
+        $txt = (($lines | ForEach-Object { $_.Text }) -join ' ') -replace '\s', ''
+        $script:NteLastText = "[oneocr:$txt]"
+        if ($txt -match '^([0-9TlI|!Oo]{1,3})') {
+          $digits = $Matches[1] -replace '[TlI|!]', '1' -replace '[Oo]', '0'
+          if ($digits -match '^\d{1,2}$') {
+            $v = [int]$digits
+            if ($v -ge 1 -and $v -le 60) { $src.Dispose(); return [double]$v }
+          }
+        }
+      } finally { $crop.Dispose() }
+    } catch { }
+  }
+  Initialize-NteOcr
+  if (-not $script:NteOcr) { $src.Dispose(); return $null }
   $imgs = @()
   try {
     $k = $src.Height / 1080.0

@@ -29,7 +29,7 @@ computer_use_skill/
 ## 環境需求
 
 - **Windows 10 / 11**（內建 Windows PowerShell 5.1 與 .NET Framework，無需額外安裝套件）
-- **Windows OCR 語言包**：需安裝與目標介面相同的語言包（例如操作繁體中文遊戲需有繁體中文 OCR）
+- **OCR 引擎（三層自動備援）**：預設自動串接 Windows 11 本機 **OneOCR**（與 `Win+Shift+T` 同源，免裝語言包即支援多語言）；找不到時自動降級至本機開源神經網路 **RapidOCR**（選裝 `pip install rapidocr onnxruntime pillow`），最後保底內建 **Windows.Media.Ocr**（需對應語言包）。降級時會透過 stderr `[OCR FALLBACK]` 與 `state\ocr_status.json` 通知使用者與 Agent
 - **管理員權限（首次啟動 Daemon）**：透過 `run_in_session1.ps1` 啟動常駐 daemon 時，會註冊一個 `RunLevel Highest` 的工作排程任務（`ClaudeComputerUse_Daemon`），以便在 UAC 提權視窗（如遊戲啟動器）前台時仍可送出鍵鼠輸入（繞過 UIPI）
 - 若系統預設封鎖 PowerShell 腳本執行，請以 `-ExecutionPolicy Bypass` 執行（所有指令範例皆已附上）
 

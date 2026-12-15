@@ -114,11 +114,48 @@ function Wait-WWWinRT($op, [type]$t) {
 }
 
 # 回傳距離（double）或 $null。$ix/$iy 為圖示中心（截圖座標）
+function Try-WWOneOcr {
+  if ($script:WWOneOcrChecked) { return $script:WWOneOcrReady }
+  $script:WWOneOcrChecked = $true
+  $script:WWOneOcrReady = $false
+  try {
+    $rootDir = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    if (-not ('CU.OneOcr' -as [type])) {
+      $dll = Join-Path $rootDir 'bin\cu_native.dll'
+      if (Test-Path $dll) { Add-Type -Path $dll }
+    }
+    if (('CU.OneOcr' -as [type]) -and [CU.OneOcr]::Init($rootDir)) {
+      $script:WWOneOcrReady = $true
+    } elseif ('CU.OneOcr' -as [type]) {
+      [Console]::Error.WriteLine("[OCR FALLBACK] WW marker_finder: OneOCR unavailable ($([CU.OneOcr]::LastError)); using Windows.Media.Ocr")
+    }
+  } catch { }
+  return $script:WWOneOcrReady
+}
+
 function Read-MarkerDistance([string]$png, [int]$ix, [int]$iy) {
-  Initialize-WWOcr
-  if (-not $script:WWOcr) { return $null }
   Add-Type -AssemblyName System.Drawing
   $src = [Drawing.Bitmap]::FromFile($png)
+  if (Try-WWOneOcr) {
+    try {
+      $k = $src.Height / 1080.0
+      $w = [int](150 * $k); $h = [int](40 * $k)
+      $x0 = [math]::Max(0, $ix - [int]($w / 2)); $y0 = [math]::Max(0, $iy + [int](24 * $k))
+      $w = [math]::Min($w, $src.Width - $x0); $h = [math]::Min($h, $src.Height - $y0)
+      $rect = New-Object Drawing.Rectangle $x0, $y0, $w, $h
+      $crop = $src.Clone($rect, $src.PixelFormat)
+      try {
+        $lines = [CU.OneOcr]::Recognize($crop)
+        $txt = (($lines | ForEach-Object { $_.Text }) -join ' ') -replace '\s', ''
+        if ($txt -match '(\d{1,3}(?:\.\d)?)米') {
+          $src.Dispose()
+          return [double]$Matches[1]
+        }
+      } finally { $crop.Dispose() }
+    } catch { }
+  }
+  Initialize-WWOcr
+  if (-not $script:WWOcr) { $src.Dispose(); return $null }
   try {
     $k = $src.Height / 1080.0
     # 從圓環下緣（半徑約 21）之下開始裁，避免環的弧線干擾 OCR
