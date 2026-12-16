@@ -425,7 +425,7 @@ def find_and_select_extra(tw_name, jp_name, jp, tw, tmp_img, use_ja_ocr=False, m
     tw_pt = None
     avatar_tpl = None
     for step in range(max_scrolls):
-        lines = ocr_rel(tw, 0.055, 0.22, 0.31, 0.66, scale=2)
+        lines = ocr_rel(tw, 0.055, 0.22, 0.31, 0.66, scale=1)
         for txt, cx, cy in lines:
             if tw_name in txt:
                 img = grab_screen(tmp_img)

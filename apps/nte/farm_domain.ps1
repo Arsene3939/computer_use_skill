@@ -102,8 +102,6 @@ function Read-RewardState($scr) {
     }
     Remove-Item $png -ErrorAction SilentlyContinue   # 全解析度截圖每張 ~2MB，用完即刪
   }
-  # 沒看到圖示（多半已在寶箱旁、標記被隱藏）時，提示字可能較小 → 放大重讀一次
-  if (-not $ic) { $lines = ConvertFrom-OcrOutput (Invoke-CU @("ocr -Scale 2")) }
 
   foreach ($l in $lines) {
     $relX = $l.X - $scr.L; $relY = $l.Y - $scr.T
@@ -310,7 +308,7 @@ Assert-Healthy
 if ($StartWithRetry) { Invoke-Retry }
 
 # 戰鬥段尾的 OCR：左上任務欄 + 上方「挑戰成功」橫幅
-$script:CombatOcr = @("ocr -Rect '0,250,400,150' -Scale 2", "ocr -Rect '560,170,800,140'")
+$script:CombatOcr = @("ocr -Rect '0,250,400,150'", "ocr -Rect '560,170,800,140'")
 function Get-NteCombatState([string]$out) {
   $txt = (($out -split "`n" | Where-Object { $_ -match '^\s*"' }) -join ' ') -replace '\s', ''
   if ($txt -match '領取紀念品|領取獎勵|挑戰成功|紀念品') { return 'ended' }
