@@ -1,4 +1,4 @@
-<#
+﻿<#
   Persistent computer-use server. Runs INSIDE the interactive desktop session (started once by
   run_in_session1.ps1 through an elevated, headless Task Scheduler task) and serves commands over
   the named pipe \\.\pipe\cu_daemon, so each action costs milliseconds instead of a new process.
@@ -233,7 +233,7 @@ $workerScript = {
   $aborted = $false
   try {
     $reader = New-Object IO.StreamReader($pipe, $utf8, $false, 65536, $true)
-    $writer = New-Object IO.StreamWriter($pipe, $utf8, $false, 65536, $true); $writer.AutoFlush = $true
+    $writer = New-Object IO.StreamWriter($pipe, $utf8, 65536, $true); $writer.AutoFlush = $true
     $cmds = New-Object Collections.Generic.List[string]
     while ($true) {
       $rt = $reader.ReadLineAsync()
