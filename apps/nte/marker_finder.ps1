@@ -98,8 +98,10 @@ function Initialize-NteOcr {
   }
   $script:NteOcr = $eng
 }
-function Wait-NteWinRT($op, [type]$t) {
-  $task = $script:NteAsTask.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(-1) | Out-Null; return $task.Result
+function Wait-NteWinRT($op, [type]$t, [int]$timeoutMs = 10000) {
+  $task = $script:NteAsTask.MakeGenericMethod($t).Invoke($null, @($op))
+  if (-not $task.Wait($timeoutMs)) { return $null }
+  return $task.Result
 }
 
 function Try-NteOneOcr {
