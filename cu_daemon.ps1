@@ -12,7 +12,7 @@
     the batch so activate + clipboard + click + type execute atomically.
   - User Preemption (Highest Priority): Physical mouse movement/clicks or keyboard presses detected
     by CU.UserPreempt's low-level hooks immediately pause running input actions and batch schedules,
-    holding a 2-second preempt lock before resuming queued operations.
+    holding a 0.5-second (500ms) preempt lock before resuming queued operations.
   - Emergency Abort Hotkey: Pressing the configured abort hotkey (default Ctrl+Alt+Backspace) immediately
     aborts all active and queued operations, releases held keys/buttons, writes state\abort_event.json,
     and returns ABORTED_BY_USER so managing agents halt and notify the user.
@@ -23,7 +23,7 @@
   argument syntax, e.g.  click -X 10 -Y 20  /  click_text -Text '開始遊戲'), then a line <<END>>.
   Server streams "### [i] <cmd> (<ms> ms)" + output per command, then <<END>>.
   Special commands:
-    __ping | __stop | __status | __preempt_status | __preempt_config -Ms <n> [-ThresholdPx <n>] [-RestoreCursor true|false]
+    __ping | __stop | __status | __preempt_status | __preempt_config -Ms <n> [-ThresholdPx <n>] [-RestoreCursor true|false [-RestoreFocus true|false]]
     __preempt_rehook | __hud [-On|-Off]
     __abort [-Reason <text>] | __abort_status | __abort_clear | __abort_config -Hotkey <spec>
     __leases | __lease -Agent <id> -Display <disp> [-TtlSec <n>] | __release -Agent <id> [-Display <disp>]
@@ -206,31 +206,49 @@ $workerScript = {
     return ($trimmed -match '^__(ping|stop|status|preempt_status|preempt_config|preempt_rehook|abort|abort_status|abort_clear|abort_config|hud|leases|release|unlock)(\s|$)')
   }
 
-  function Restore-CursorIfCrossMonitor {
-    if (-not [CU.DaemonScheduler]::RestoreCursorEnabled) { return }
-    if (-not [CU.UserPreempt]::HasPhysicalMouse) { return }
-    if ([CU.UserPreempt]::IsPreempted() -or [CU.UserPreempt]::IsAborted) { return }
+  function Restore-UserContextIfCrossMonitor([IntPtr]$prevFg, [long]$preemptBefore) {
+    if ([CU.UserPreempt]::PreemptCount -ne $preemptBefore -or [CU.UserPreempt]::IsPreempted() -or [CU.UserPreempt]::IsAborted) { return }
+    $wantCursor = [CU.DaemonScheduler]::RestoreCursorEnabled -and [CU.UserPreempt]::HasPhysicalMouse
+    $wantFocus = [CU.DaemonScheduler]::RestoreFocusEnabled -and ($prevFg -ne [IntPtr]::Zero)
+    if (-not $wantCursor -and -not $wantFocus) { return }
     try {
       $cur = New-Object CU.Native+POINT
       if (-not [CU.Native]::GetCursorPos([ref]$cur)) { return }
-      $px = [CU.UserPreempt]::LastPhysicalMouseX
-      $py = [CU.UserPreempt]::LastPhysicalMouseY
       $disps = @([CU.Native]::Displays())
       if ($disps.Count -lt 2) { return }
       $dL = [int[]]@($disps | ForEach-Object { $_.Bounds.Left })
       $dT = [int[]]@($disps | ForEach-Object { $_.Bounds.Top })
       $dR = [int[]]@($disps | ForEach-Object { $_.Bounds.Right })
       $dB = [int[]]@($disps | ForEach-Object { $_.Bounds.Bottom })
-      if ([CU.DaemonScheduler]::IsDifferentDisplay($cur.X, $cur.Y, $px, $py, $dL, $dT, $dR, $dB)) {
-        [CU.Native]::RestoreCursorSilent($px, $py)
+      if ($wantCursor) {
+        $px = [CU.UserPreempt]::LastPhysicalMouseX
+        $py = [CU.UserPreempt]::LastPhysicalMouseY
+        if ([CU.DaemonScheduler]::IsDifferentDisplay($cur.X, $cur.Y, $px, $py, $dL, $dT, $dR, $dB)) {
+          [CU.Native]::RestoreCursorSilent($px, $py)
+        }
+      }
+      if ($wantFocus) {
+        if ([CU.Native]::IsWindow($prevFg) -and [CU.Native]::IsWindowVisible($prevFg) -and -not [CU.Native]::IsIconic($prevFg) -and [CU.Native]::GetForegroundWindow() -ne $prevFg) {
+          $fr = New-Object CU.Native+RECT
+          if ([CU.Native]::GetWindowRect($prevFg, [ref]$fr)) {
+            $fcx = [int](($fr.Left + $fr.Right) / 2)
+            $fcy = [int](($fr.Top + $fr.Bottom) / 2)
+            if ([CU.DaemonScheduler]::IsDifferentDisplay($cur.X, $cur.Y, $fcx, $fcy, $dL, $dT, $dR, $dB)) {
+              [CU.Native]::ForceForeground($prevFg, $false) | Out-Null
+            }
+          }
+        }
       }
     } catch {}
   }
 
   $utf8 = New-Object Text.UTF8Encoding($false)
   $inputToken = $null
+  $isTaskConn = $false
   $didWrite = $false
   $aborted = $false
+  $preBatchFg = [IntPtr]::Zero
+  $preBatchPreemptCount = 0L
   try {
     $reader = New-Object IO.StreamReader($pipe, $utf8, $false, 65536, $true)
     $writer = New-Object IO.StreamWriter($pipe, $utf8, 65536, $true); $writer.AutoFlush = $true
@@ -255,6 +273,10 @@ $workerScript = {
       $writer.WriteLine('<<END>>')
       $pipe.WaitForPipeDrain()
       return
+    }
+    if (-not $allControl) {
+      $isTaskConn = $true
+      [CU.DaemonScheduler]::IncrementActiveTaskWorkers() | Out-Null
     }
 
     $needsInputLock = [CU.DaemonScheduler]::BatchNeedsInputLock($cmdArray)
@@ -292,6 +314,8 @@ $workerScript = {
     if ($needsInputLock) {
       try {
         $inputToken = [CU.DaemonScheduler]::EnterInputSection($batchAgent, 600000, $onQueueBeat, 5000)
+        $preBatchFg = [CU.Native]::GetForegroundWindow()
+        $preBatchPreemptCount = [CU.UserPreempt]::PreemptCount
       } catch [OperationCanceledException] {
         Sync-WorkerAbortFile
         $writer.WriteLine((Format-AbortError))
@@ -316,8 +340,8 @@ $workerScript = {
         break
       }
       if ($trimmed -eq '__status') {
-        $writer.WriteLine(("pid={0} active_workers={1} hud={2} restore_cursor={3}" -f `
-          $sharedState.DaemonPid, [CU.DaemonScheduler]::ActiveWorkers, [CU.StatusHud]::IsRunning, [CU.DaemonScheduler]::RestoreCursorEnabled))
+        $writer.WriteLine(("pid={0} active_workers={1} active_tasks={2} hud_running={3} hud_visible={4} restore_cursor={5} restore_focus={6}" -f `
+          $sharedState.DaemonPid, [CU.DaemonScheduler]::ActiveWorkers, [CU.DaemonScheduler]::ActiveTaskWorkers, [CU.StatusHud]::IsRunning, [CU.StatusHud]::IsVisible, [CU.DaemonScheduler]::RestoreCursorEnabled, [CU.DaemonScheduler]::RestoreFocusEnabled))
         $writer.WriteLine("preempt: " + [CU.UserPreempt]::StatusSummary())
         foreach ($ln in ([CU.DaemonScheduler]::ListLeases() -split "`n")) { $writer.WriteLine($ln) }
         continue
@@ -334,7 +358,10 @@ $workerScript = {
         $rcVal = Get-ArgVal $trimmed 'RestoreCursor'
         if ($rcVal -match '^(?i)(true|1|on)$') { [CU.DaemonScheduler]::RestoreCursorEnabled = $true }
         elseif ($rcVal -match '^(?i)(false|0|off)$') { [CU.DaemonScheduler]::RestoreCursorEnabled = $false }
-        $writer.WriteLine(([CU.UserPreempt]::StatusSummary() + " restore_cursor=" + [CU.DaemonScheduler]::RestoreCursorEnabled))
+        $rfVal = Get-ArgVal $trimmed 'RestoreFocus'
+        if ($rfVal -match '^(?i)(true|1|on)$') { [CU.DaemonScheduler]::RestoreFocusEnabled = $true }
+        elseif ($rfVal -match '^(?i)(false|0|off)$') { [CU.DaemonScheduler]::RestoreFocusEnabled = $false }
+        $writer.WriteLine(([CU.UserPreempt]::StatusSummary() + " restore_cursor=" + [CU.DaemonScheduler]::RestoreCursorEnabled + " restore_focus=" + [CU.DaemonScheduler]::RestoreFocusEnabled))
         continue
       }
       if ($trimmed -eq '__preempt_rehook') {
@@ -478,13 +505,14 @@ $workerScript = {
       }
     }
 
-    if ($didWrite -and -not $aborted) { Restore-CursorIfCrossMonitor }
+    if ($didWrite -and -not $aborted) { Restore-UserContextIfCrossMonitor $preBatchFg $preBatchPreemptCount }
     $writer.WriteLine('<<END>>')
     $pipe.WaitForPipeDrain()
   }
   catch { Write-WorkerLog "connection error: $_" }
   finally {
     if ($inputToken) { [CU.DaemonScheduler]::ExitInputSection($inputToken) }
+    if ($isTaskConn) { [CU.DaemonScheduler]::DecrementActiveTaskWorkers() | Out-Null }
     try { $pipe.Dispose() } catch {}
     [CU.DaemonScheduler]::DecrementActiveWorkers() | Out-Null
   }

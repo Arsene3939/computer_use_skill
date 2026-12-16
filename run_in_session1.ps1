@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Client for cu_daemon.ps1 - run computer_use.ps1 commands on the INTERACTIVE desktop (Session 1),
   also from a non-interactive shell such as SSH (Session 0), with millisecond overhead per command.
@@ -111,14 +111,30 @@ function Send-Request([string[]]$lines, [int]$connectMs = 5000, [int]$timeoutSec
 }
 
 function Start-Daemon {
-  $user = (Get-CimInstance Win32_ComputerSystem -Property UserName).UserName
-  if (-not $user) { throw 'no interactive user logged on - no desktop session to drive' }
   $taskArgs = '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f (Join-Path $dir 'cu_daemon.ps1')
-  $action = New-ScheduledTaskAction -Execute 'conhost.exe' -WorkingDirectory $dir -Argument $taskArgs
-  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-  Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -User $user -RunLevel Highest `
-    -Force -Description 'computer_use daemon on the interactive desktop (Claude Code)' | Out-Null
+  $existing = $null
+  try { $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
+  $needsRegister = $true
+  if ($existing -and $existing.Actions -and $existing.Actions.Count -gt 0) {
+    $act0 = $existing.Actions[0]
+    if ($act0.Execute -ieq 'conhost.exe' -and $act0.Arguments -eq $taskArgs -and $act0.WorkingDirectory -ieq $dir) {
+      $needsRegister = $false
+    }
+  }
+  if ($needsRegister) {
+    $user = (Get-CimInstance Win32_ComputerSystem -Property UserName).UserName
+    if (-not $user) { throw 'no interactive user logged on - no desktop session to drive' }
+    $action = New-ScheduledTaskAction -Execute 'conhost.exe' -WorkingDirectory $dir -Argument $taskArgs
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+      -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+    try {
+      Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -User $user -RunLevel Highest `
+        -Force -Description 'computer_use daemon on the interactive desktop (Claude Code)' | Out-Null
+    } catch {
+      if (-not $existing) { throw }
+      Write-Warning "Register-ScheduledTask skipped (non-elevated shell); starting existing task '$taskName'."
+    }
+  }
   Start-ScheduledTask -TaskName $taskName
   $deadline = (Get-Date).AddSeconds(30)
   while ((Get-Date) -lt $deadline) {
@@ -141,6 +157,7 @@ $timeoutSec = 60
 $clientAgentId = ''
 $clientDisplay = ''
 $clientRestoreCursor = $false
+$clientRestoreFocus = $false
 $clientStrictPreempt = $false
 $forceDaemon = $false
 $cleanArgs = New-Object Collections.Generic.List[string]
@@ -156,6 +173,8 @@ for ($i = 0; $i -lt $args.Count; $i++) {
     $forceDaemon = $true
   } elseif ($a -ieq '-RestoreCursor' -and $cleanArgs.Count -eq 0) {
     $clientRestoreCursor = $true
+  } elseif ($a -ieq '-RestoreFocus' -and $cleanArgs.Count -eq 0) {
+    $clientRestoreFocus = $true
   } elseif ($a -ieq '-StrictPreemptGuard' -and $cleanArgs.Count -eq 0) {
     $clientStrictPreempt = $true
   } elseif ($a -ieq '-AgentId' -and ($i + 1) -lt $args.Count -and $cleanArgs.Count -eq 0) {
@@ -169,8 +188,8 @@ for ($i = 0; $i -lt $args.Count; $i++) {
 }
 $args = $cleanArgs.ToArray()
 
-# already on the interactive desktop -> direct call unless -Batch / -Daemon / -UseDaemon / -AgentId
-if (-not $forceDaemon -and [Diagnostics.Process]::GetCurrentProcess().SessionId -ne 0 -and $args.Count -and $args[0] -notin '-Batch', '-Daemon') {
+# already on the interactive desktop -> direct call unless -Batch / -Daemon / -UseDaemon / -AgentId / __* control command
+if (-not $forceDaemon -and [Diagnostics.Process]::GetCurrentProcess().SessionId -ne 0 -and $args.Count -and $args[0] -notin '-Batch', '-Daemon' -and $args[0] -notlike '__*') {
   & (Join-Path $dir 'computer_use.ps1') @args
   return
 }
@@ -220,6 +239,12 @@ if ($clientRestoreCursor) {
   $lines = @($lines | ForEach-Object {
     if ($_ -match '^__' -or $_ -match '(?i)(?:^|\s)-RestoreCursor\b') { $_ }
     else { "$_ -RestoreCursor" }
+  })
+}
+if ($clientRestoreFocus) {
+  $lines = @($lines | ForEach-Object {
+    if ($_ -match '^__' -or $_ -match '(?i)(?:^|\s)-RestoreFocus\b') { $_ }
+    else { "$_ -RestoreFocus" }
   })
 }
 if ($clientStrictPreempt) {

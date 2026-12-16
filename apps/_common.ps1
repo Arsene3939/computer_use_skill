@@ -1,4 +1,4 @@
-# Shared helper library for game automation scripts under apps/.
+﻿# Shared helper library for game automation scripts under apps/.
 # Provides:
 #   - Test-CUAborted: checks state\abort_event.json for emergency user abort
 #   - Write-CUHeartbeat: atomic JSON heartbeat writer

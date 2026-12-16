@@ -13,12 +13,12 @@ namespace CU {
 
 // Global physical user-input preemption monitor (WH_MOUSE_LL + WH_KEYBOARD_LL) + Emergency Abort Hotkey.
 // - Physical human mouse movement/clicks or keyboard presses immediately pause all automation
-//   (running scripts, input primitives, and daemon batch schedules) and hold a 2-second preempt lock.
+//   (running scripts, input primitives, and daemon batch schedules) and hold a 0.5-second (500ms) preempt lock.
 // - Pressing the Emergency Abort Hotkey (default: Ctrl+Alt+Backspace) immediately ABORTS all active and
 //   queued automation operations, releases held keys/buttons, and notifies callers/managing agents.
 // - Synthetic SendInput events (flagged INJECTED or tagged CU_EXTRA_INFO) and 0-2px mouse jitter are ignored.
 public static class UserPreempt {
-  public const int DefaultLockDurationMs = 2000;
+  public const int DefaultLockDurationMs = 500;
   public const int DefaultMouseMoveThresholdPx = 3;
   public const string DefaultAbortHotkey = "Ctrl+Alt+Backspace";
   public static readonly IntPtr CU_EXTRA_INFO = new IntPtr(0x4355494E); // "CUIN"
@@ -445,7 +445,10 @@ public static class UserPreempt {
 // Lightweight, click-through, non-focus-stealing Win32 corner status pill (no extra .NET assemblies).
 public static class StatusHud {
   const uint WS_POPUP = 0x80000000;
-  const uint WS_VISIBLE = 0x10000000;
+  const int SW_HIDE = 0;
+  const int SW_SHOWNOACTIVATE = 4;
+  const int HUD_W = 270;
+  const int HUD_H = 26;
   const uint WS_EX_TOPMOST = 0x00000008;
   const uint WS_EX_TRANSPARENT = 0x00000020;
   const uint WS_EX_TOOLWINDOW = 0x00000080;
@@ -507,10 +510,17 @@ public static class StatusHud {
 
   static readonly object _hudLock = new object();
   static volatile bool _running = false;
+  static volatile bool _visible = false;
   static IntPtr _hwnd = IntPtr.Zero;
   static WndProcDelegate _wndProc;
 
   public static bool IsRunning { get { return _running; } }
+  public static bool IsVisible { get { return _visible; } }
+
+  // Show HUD only when an agent task is actively executing or after an emergency abort (hidden when daemon is idle).
+  public static bool ShouldBeVisible() {
+    return UserPreempt.IsAborted || DaemonScheduler.ActiveTaskWorkers > 0;
+  }
 
   public static string CurrentLabel(out uint bgColorRef) {
     if (UserPreempt.IsAborted) {
@@ -522,7 +532,7 @@ public static class StatusHud {
       bgColorRef = 0x001673F9; // Orange (BGR)
       return string.Format("USER LOCK {0:0.0}s", rem / 1000.0);
     }
-    int w = DaemonScheduler.ActiveWorkers;
+    int w = DaemonScheduler.ActiveTaskWorkers;
     if (w > 0) {
       bgColorRef = 0x00EB6325; // Blue (BGR)
       return string.Format("CU ACTIVE ({0}) | {1}", w, UserPreempt.AbortHotkeyName);
@@ -533,7 +543,15 @@ public static class StatusHud {
 
   static IntPtr HudWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam) {
     if (msg == WM_TIMER) {
-      InvalidateRect(hWnd, IntPtr.Zero, false);
+      bool want = ShouldBeVisible();
+      if (want && !_visible) {
+        Native.ShowWindow(hWnd, SW_SHOWNOACTIVATE);
+        _visible = true;
+      } else if (!want && _visible) {
+        Native.ShowWindow(hWnd, SW_HIDE);
+        _visible = false;
+      }
+      if (want) InvalidateRect(hWnd, IntPtr.Zero, false);
       return IntPtr.Zero;
     }
     if (msg == WM_PAINT) {
@@ -542,7 +560,7 @@ public static class StatusHud {
       uint bg;
       string label = CurrentLabel(out bg);
       IntPtr brush = CreateSolidBrush(bg);
-      var rc = new Native.RECT { Left = 0, Top = 0, Right = 240, Bottom = 26 };
+      var rc = new Native.RECT { Left = 0, Top = 0, Right = HUD_W, Bottom = HUD_H };
       FillRect(hdc, ref rc, brush);
       DeleteObject(brush);
       SetBkMode(hdc, TRANSPARENT_BK);
@@ -576,14 +594,15 @@ public static class StatusHud {
           };
           RegisterClassEx(ref wc);
           int sw = Native.GetSystemMetrics(0);
-          int x = Math.Max(0, sw - 252);
+          int x = Math.Max(0, sw - (HUD_W + 12));
           IntPtr h = CreateWindowEx(
             WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
-            cls, "CU Status", WS_POPUP | WS_VISIBLE, x, 10, 240, 26, IntPtr.Zero, IntPtr.Zero, hInst, IntPtr.Zero);
+            cls, "CU Status", WS_POPUP, x, 10, HUD_W, HUD_H, IntPtr.Zero, IntPtr.Zero, hInst, IntPtr.Zero);
           if (h == IntPtr.Zero) { _running = false; return; }
           _hwnd = h;
+          _visible = false;
           SetLayeredWindowAttributes(h, 0, 215, LWA_ALPHA);
-          SetTimer(h, new IntPtr(1), 200, IntPtr.Zero);
+          SetTimer(h, new IntPtr(1), 150, IntPtr.Zero);
           MSG m;
           while (GetMessage(out m, IntPtr.Zero, 0, 0) > 0) {
             TranslateMessage(ref m);
@@ -592,6 +611,7 @@ public static class StatusHud {
         } catch { }
         finally {
           _hwnd = IntPtr.Zero;
+          _visible = false;
           _running = false;
         }
       });
@@ -625,7 +645,9 @@ public static class DaemonScheduler {
   static readonly LinkedList<string> _waitQueue = new LinkedList<string>();
 
   static int _activeWorkers = 0;
-  static volatile bool _restoreCursorEnabled = false;
+  static int _activeTaskWorkers = 0;
+  static volatile bool _restoreCursorEnabled = true;
+  static volatile bool _restoreFocusEnabled = true;
   static string _inputLeaseAgent = null;
   static long _inputLeaseExpiresAtMs = 0;
   static bool _inputSectionBusy = false;
@@ -644,6 +666,20 @@ public static class DaemonScheduler {
   public static bool RestoreCursorEnabled {
     get { return _restoreCursorEnabled; }
     set { _restoreCursorEnabled = value; }
+  }
+  public static bool RestoreFocusEnabled {
+    get { return _restoreFocusEnabled; }
+    set { _restoreFocusEnabled = value; }
+  }
+
+  public static int ActiveTaskWorkers { get { return Volatile.Read(ref _activeTaskWorkers); } }
+  public static int IncrementActiveTaskWorkers() { return Interlocked.Increment(ref _activeTaskWorkers); }
+  public static int DecrementActiveTaskWorkers() {
+    while (true) {
+      int cur = Volatile.Read(ref _activeTaskWorkers);
+      int next = cur > 0 ? cur - 1 : 0;
+      if (Interlocked.CompareExchange(ref _activeTaskWorkers, next, cur) == cur) return next;
+    }
   }
 
   public static int ActiveWorkers { get { return Volatile.Read(ref _activeWorkers); } }
@@ -666,7 +702,9 @@ public static class DaemonScheduler {
       _lastFocusedHwnd.Clear();
       _waitQueue.Clear();
       Volatile.Write(ref _activeWorkers, 0);
-      _restoreCursorEnabled = false;
+      Volatile.Write(ref _activeTaskWorkers, 0);
+      _restoreCursorEnabled = true;
+      _restoreFocusEnabled = true;
       _inputLeaseAgent = null;
       _inputLeaseExpiresAtMs = 0;
       _inputSectionBusy = false;

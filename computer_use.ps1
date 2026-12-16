@@ -4,7 +4,7 @@
   Eyes  : screenshot (grid) / snapshot (UI Automation element list + numbered Set-of-Mark boxes)
   Hands : SendInput mouse & keyboard with real move events (reliable in WinUI apps such as the new Paint)
   Headless: uia_invoke / uia_set_value / uia_toggle (UI Automation patterns without moving cursor or stealing focus)
-  Safety: UserPreempt 2s physical mouse/keyboard preempt lock, per-display snapshot isolation, and display coordinate fence.
+  Safety: UserPreempt 0.5s (500ms) physical mouse/keyboard preempt lock, per-display snapshot isolation, and display coordinate fence.
 
 .EXAMPLES
   .\computer_use.ps1 snapshot                         # annotated screenshot + element list (labels)
@@ -89,8 +89,9 @@ param(
   [switch]$NoFence,
   # Finite WinRT OCR wait timeout in milliseconds (prevents infinite hang)
   [int]$OcrTimeoutMs = 10000,
-  # Cross-monitor cursor restore after write actions (when physical mouse is on another display)
+  # Cross-monitor cursor & window focus restore after write actions (when user is on another display)
   [switch]$RestoreCursor,
+  [switch]$RestoreFocus,
   # Abort click if user preemption changed the top-level window under the target point
   [switch]$StrictPreemptGuard
 )
@@ -197,20 +198,38 @@ function Guard-PreemptTarget([int]$px, [int]$py, [IntPtr]$hwndBefore, [long]$pre
   }
 }
 
+$script:InitialForegroundHwnd = [CU.Native]::GetForegroundWindow()
+$script:InitialPreemptCount = [CU.UserPreempt]::PreemptCount
+
 function Restore-CursorIfRequested {
-  if (-not $RestoreCursor) { return }
-  if (-not [CU.UserPreempt]::HasPhysicalMouse -or [CU.UserPreempt]::IsPreempted() -or [CU.UserPreempt]::IsAborted) { return }
+  if (-not $RestoreCursor -and -not $RestoreFocus) { return }
+  if ([CU.UserPreempt]::PreemptCount -ne $script:InitialPreemptCount -or [CU.UserPreempt]::IsPreempted() -or [CU.UserPreempt]::IsAborted) { return }
   if ($displays.Count -lt 2) { return }
   $cur = New-Object CU.Native+POINT
   if (-not [CU.Native]::GetCursorPos([ref]$cur)) { return }
-  $px = [CU.UserPreempt]::LastPhysicalMouseX
-  $py = [CU.UserPreempt]::LastPhysicalMouseY
   $dL = [int[]]@($displays | ForEach-Object { $_.Bounds.Left })
   $dT = [int[]]@($displays | ForEach-Object { $_.Bounds.Top })
   $dR = [int[]]@($displays | ForEach-Object { $_.Bounds.Right })
   $dB = [int[]]@($displays | ForEach-Object { $_.Bounds.Bottom })
-  if ([CU.DaemonScheduler]::IsDifferentDisplay($cur.X, $cur.Y, $px, $py, $dL, $dT, $dR, $dB)) {
-    [CU.Native]::RestoreCursorSilent($px, $py)
+  if ($RestoreCursor -and [CU.UserPreempt]::HasPhysicalMouse) {
+    $px = [CU.UserPreempt]::LastPhysicalMouseX
+    $py = [CU.UserPreempt]::LastPhysicalMouseY
+    if ([CU.DaemonScheduler]::IsDifferentDisplay($cur.X, $cur.Y, $px, $py, $dL, $dT, $dR, $dB)) {
+      [CU.Native]::RestoreCursorSilent($px, $py)
+    }
+  }
+  $prevFg = $script:InitialForegroundHwnd
+  if (($RestoreFocus -or $RestoreCursor) -and $prevFg -ne [IntPtr]::Zero) {
+    if ([CU.Native]::IsWindow($prevFg) -and [CU.Native]::IsWindowVisible($prevFg) -and -not [CU.Native]::IsIconic($prevFg) -and [CU.Native]::GetForegroundWindow() -ne $prevFg) {
+      $fr = New-Object CU.Native+RECT
+      if ([CU.Native]::GetWindowRect($prevFg, [ref]$fr)) {
+        $fcx = [int](($fr.Left + $fr.Right) / 2)
+        $fcy = [int](($fr.Top + $fr.Bottom) / 2)
+        if ([CU.DaemonScheduler]::IsDifferentDisplay($cur.X, $cur.Y, $fcx, $fcy, $dL, $dT, $dR, $dB)) {
+          [CU.Native]::ForceForeground($prevFg, $false) | Out-Null
+        }
+      }
+    }
   }
 }
 

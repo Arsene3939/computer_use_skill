@@ -32,30 +32,30 @@ public class NativeSchedulerTestSuite {
     _failed = 0;
 
     // ===== Group 1: User Input Preemption (2s Lock & Physical vs Synthetic Filtering) =====
-    RunScenario(1, "Physical mouse move (> threshold) triggers 2000ms lock immediately", delegate () {
-      Assert(UserPreempt.LockDurationMs == 2000, "default lock must be 2000ms");
+    RunScenario(1, "Physical mouse move (> threshold) triggers 500ms lock immediately", delegate () {
+      Assert(UserPreempt.LockDurationMs == 500, "default lock must be 500ms");
       Assert(!UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 100, 100, 0x1, IntPtr.Zero, 1000), "seed baseline synthetically");
       bool hit = UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 110, 100, 0x0, IntPtr.Zero, 1050);
       Assert(hit, "10px physical move must trigger preempt");
-      Assert(UserPreempt.RemainingLockMsAt(1050) == 2000, "lock should be 2000ms");
-      Assert(UserPreempt.RemainingLockMsAt(3049) == 1, "lock should still hold at 1999ms");
-      Assert(UserPreempt.RemainingLockMsAt(3050) == 0, "lock should release at 2000ms");
+      Assert(UserPreempt.RemainingLockMsAt(1050) == 500, "lock should be 500ms");
+      Assert(UserPreempt.RemainingLockMsAt(1549) == 1, "lock should still hold at 499ms");
+      Assert(UserPreempt.RemainingLockMsAt(1550) == 0, "lock should release at 500ms");
       Assert(UserPreempt.LastSource == "mouse", "source should be mouse");
     });
 
-    RunScenario(2, "Physical mouse click (0px move) triggers 2000ms lock immediately", delegate () {
+    RunScenario(2, "Physical mouse click (0px move) triggers 500ms lock immediately", delegate () {
       UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 200, 200, 0x1, IntPtr.Zero, 1000);
       const uint WM_LBUTTONDOWN = 0x0201;
       bool hit = UserPreempt.HandleMouseEvent(WM_LBUTTONDOWN, 200, 200, 0x0, IntPtr.Zero, 1100);
       Assert(hit, "physical click at same coords must trigger preempt");
-      Assert(UserPreempt.RemainingLockMsAt(1100) == 2000, "lock should be 2000ms");
+      Assert(UserPreempt.RemainingLockMsAt(1100) == 500, "lock should be 500ms");
     });
 
-    RunScenario(3, "Physical keyboard press triggers 2000ms lock immediately", delegate () {
+    RunScenario(3, "Physical keyboard press triggers 500ms lock immediately", delegate () {
       const uint WM_KEYDOWN = 0x0100;
       bool hit = UserPreempt.HandleKeyboardEvent(WM_KEYDOWN, 0x41, 0x0, IntPtr.Zero, 2000);
       Assert(hit, "physical keydown must trigger preempt");
-      Assert(UserPreempt.RemainingLockMsAt(2000) == 2000, "lock should be 2000ms");
+      Assert(UserPreempt.RemainingLockMsAt(2000) == 500, "lock should be 500ms");
       Assert(UserPreempt.LastSource == "keyboard", "source should be keyboard");
     });
 
@@ -94,13 +94,13 @@ public class NativeSchedulerTestSuite {
       Assert(UserPreempt.PreemptCount == 0, "count must stay 0");
     });
 
-    RunScenario(9, "Sliding 2s window extends lock on continuous human input", delegate () {
+    RunScenario(9, "Sliding 0.5s window extends lock on continuous human input", delegate () {
       UserPreempt.TriggerPreemptAt("mouse", 1000);
-      Assert(UserPreempt.RemainingLockMsAt(2500) == 500, "500ms left at t=2500");
-      UserPreempt.TriggerPreemptAt("keyboard", 2500);
-      Assert(UserPreempt.RemainingLockMsAt(3500) == 1000, "extended to t=4500");
-      Assert(UserPreempt.RemainingLockMsAt(4500) == 0, "released at t=4500");
-      Assert(UserPreempt.PreemptCount == 2, "count=2");
+      Assert(UserPreempt.RemainingLockMsAt(1400) == 100, "100ms left at t=1400");
+      UserPreempt.TriggerPreemptAt("keyboard", 1400);
+      Assert(UserPreempt.RemainingLockMsAt(1400) == 500, "lock extended to 500ms at t=1400");
+      Assert(UserPreempt.RemainingLockMsAt(1899) == 1, "lock still active at t=1899");
+      Assert(UserPreempt.RemainingLockMsAt(1900) == 0, "lock released at t=1900");
     });
 
     RunScenario(10, "Mid-batch preemption pauses immediately and resumes remaining steps after lock release", delegate () {
@@ -480,14 +480,14 @@ public class NativeSchedulerTestSuite {
       Assert(!UserPreempt.IsPreempted(), "0ms lock never blocks");
     });
 
-    RunScenario(38, "Mouse wheel, right-click, and middle-click trigger 2000ms lock at 0px cursor delta", delegate () {
+    RunScenario(38, "Mouse wheel, right-click, and middle-click trigger 500ms lock at 0px cursor delta", delegate () {
       UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 500, 500, 0x1, IntPtr.Zero, 1000);
       uint[] msgs = { 0x020A /*WM_MOUSEWHEEL*/, 0x0204 /*WM_RBUTTONDOWN*/, 0x0207 /*WM_MBUTTONDOWN*/ };
       for (int i = 0; i < msgs.Length; i++) {
         UserPreempt.ResetForTest();
         UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 500, 500, 0x1, IntPtr.Zero, 1000);
         Assert(UserPreempt.HandleMouseEvent(msgs[i], 500, 500, 0x0, IntPtr.Zero, 1100), "msg 0x" + msgs[i].ToString("X") + " must trigger");
-        Assert(UserPreempt.RemainingLockMsAt(1100) == 2000, "2000ms lock required");
+        Assert(UserPreempt.RemainingLockMsAt(1100) == 500, "500ms lock required");
       }
     });
 
@@ -526,7 +526,7 @@ public class NativeSchedulerTestSuite {
     RunScenario(42, "Pressing Backspace alone or Ctrl+Backspace without Alt only triggers 2s preempt, NOT abort", delegate () {
       UserPreempt.HandleKeyboardEvent(UserPreempt.WM_KEYDOWN, 0x08 /*VK_BACK*/, 0, IntPtr.Zero, 1000);
       Assert(!UserPreempt.IsAborted, "bare Backspace must not abort");
-      Assert(UserPreempt.RemainingLockMsAt(1000) == 2000, "bare Backspace triggers 2s preempt");
+      Assert(UserPreempt.RemainingLockMsAt(1000) == 500, "bare Backspace triggers 2s preempt");
 
       UserPreempt.ResetForTest();
       UserPreempt.HandleKeyboardEvent(UserPreempt.WM_KEYDOWN, 0xA2 /*VK_LCONTROL*/, 0, IntPtr.Zero, 1000);
@@ -630,7 +630,7 @@ public class NativeSchedulerTestSuite {
       string lbl = StatusHud.CurrentLabel(out col);
       Assert(lbl.IndexOf("READY") >= 0 && lbl.IndexOf("Ctrl+Alt+Backspace") >= 0, "READY label expected, got: " + lbl);
 
-      DaemonScheduler.IncrementActiveWorkers();
+      DaemonScheduler.IncrementActiveTaskWorkers();
       lbl = StatusHud.CurrentLabel(out col);
       Assert(lbl.IndexOf("ACTIVE") >= 0, "ACTIVE label expected, got: " + lbl);
 
@@ -641,7 +641,7 @@ public class NativeSchedulerTestSuite {
       UserPreempt.TriggerAbort("hotkey:Ctrl+Alt+Backspace");
       lbl = StatusHud.CurrentLabel(out col);
       Assert(lbl.IndexOf("ABORTED") >= 0, "ABORTED label expected, got: " + lbl);
-      DaemonScheduler.DecrementActiveWorkers();
+      DaemonScheduler.DecrementActiveTaskWorkers();
     });
 
     RunScenario(50, "Physical mouse tracking records real user cursor coords and ignores synthetic moves", delegate () {
@@ -678,6 +678,43 @@ public class NativeSchedulerTestSuite {
       catch (OperationCanceledException ex) { threw = true; msg = ex.Message; }
       Assert(threw, "ThrowIfAborted must throw when aborted");
       Assert(msg.IndexOf("ABORTED_BY_USER") >= 0 && msg.IndexOf("Ctrl+Alt+Backspace") >= 0, "message must include ABORTED_BY_USER and hotkey");
+    });
+
+    RunScenario(53, "StatusHud.ShouldBeVisible is false when idle/control-only, true during active task or abort", delegate () {
+      Assert(!StatusHud.ShouldBeVisible(), "HUD must be hidden when daemon is idle");
+      // Control connection (e.g. __ping / __status) increments ActiveWorkers only -> HUD stays hidden
+      DaemonScheduler.IncrementActiveWorkers();
+      Assert(!StatusHud.ShouldBeVisible(), "HUD must stay hidden for control-only __ping/__status workers");
+      // Real agent task increments ActiveTaskWorkers -> HUD becomes visible
+      DaemonScheduler.IncrementActiveTaskWorkers();
+      Assert(StatusHud.ShouldBeVisible(), "HUD must be visible while agent task is active");
+      // Task completes -> HUD hides again
+      DaemonScheduler.DecrementActiveTaskWorkers();
+      Assert(!StatusHud.ShouldBeVisible(), "HUD must hide again once agent task finishes");
+      // Emergency abort -> HUD stays visible in red until cleared
+      UserPreempt.TriggerAbort("hotkey:Ctrl+Alt+Backspace");
+      Assert(StatusHud.ShouldBeVisible(), "HUD must stay visible when aborted");
+      UserPreempt.ClearAbort();
+      Assert(!StatusHud.ShouldBeVisible(), "HUD must hide again after ClearAbort when idle");
+      DaemonScheduler.DecrementActiveWorkers();
+    });
+
+    RunScenario(54, "Cross-monitor RestoreCursorEnabled and RestoreFocusEnabled default to true and toggle cleanly", delegate () {
+      Assert(DaemonScheduler.RestoreCursorEnabled, "RestoreCursorEnabled should default to true");
+      Assert(DaemonScheduler.RestoreFocusEnabled, "RestoreFocusEnabled should default to true");
+      DaemonScheduler.RestoreCursorEnabled = false;
+      DaemonScheduler.RestoreFocusEnabled = false;
+      Assert(!DaemonScheduler.RestoreCursorEnabled && !DaemonScheduler.RestoreFocusEnabled, "both flags should toggle off");
+    });
+
+    RunScenario(55, "Default 500ms UserPreempt sliding lock extends on continuous input and releases promptly", delegate () {
+      Assert(UserPreempt.DefaultLockDurationMs == 500, "default lock must be 500ms");
+      Assert(UserPreempt.LockDurationMs == 500, "active lock must default to 500ms");
+      UserPreempt.TriggerPreemptAt("mouse", 1000);
+      Assert(UserPreempt.RemainingLockMsAt(1250) == 250, "250ms left at t=1250");
+      UserPreempt.TriggerPreemptAt("keyboard", 1400);
+      Assert(UserPreempt.RemainingLockMsAt(1400) == 500, "extended to 500ms at t=1400");
+      Assert(UserPreempt.RemainingLockMsAt(1900) == 0, "released cleanly at t=1900");
     });
 
     Console.WriteLine(string.Format("\nSUMMARY: {0} passed, {1} failed (total {2})", _passed, _failed, _passed + _failed));

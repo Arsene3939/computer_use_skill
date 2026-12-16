@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Runs the 28-scenario unit test suite for CU.UserPreempt and CU.DaemonScheduler on Windows PowerShell 5.1.
 #>
