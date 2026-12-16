@@ -21,7 +21,9 @@
   # 無啟動裝置副本（如無音清剿：進本／再次挑戰後直接開戰倒數，不需按 F 開怪）
   [switch]$NoStartDevice,
   # 目標螢幕：primary（預設）或 1 / secondary 等（與 computer_use.ps1 -Display 相同）
-  [string]$Display = 'primary'
+  [string]$Display = 'primary',
+  # 同螢幕多遊戲排隊用 AgentId（自動申請並續約 Display Lease，避免與其他遊戲腳本互搶前景）
+  [string]$AgentId = 'ww_farm'
 )
 
 # 模擬領域多輪自動刷：開戰 → 戰鬥 → 依畫面寶箱標記（N米）自動找回音之鑰 → 領獎 → 再次挑戰。
@@ -44,10 +46,13 @@ function Write-Heartbeat([string]$step, [string]$status = 'running', [string]$de
 }
 Write-Heartbeat 'startup' 'running'
 
+$script:LeaseHeld = $false
+
 function Invoke-CU([string[]]$Batch) {
-  # 直接在本程序呼叫 client（每次 ~50 ms），並支援 daemon 重啟退避重試與緊急中止偵測
+  # 直接在本程序呼叫 client（每次 ~50 ms），並支援 daemon 重啟退避重試、Display Lease 續約與緊急中止偵測
+  if ($script:LeaseHeld) { Renew-CUScriptSession $runner $AgentId $Display 90 20 }
   try {
-    return (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $Display)
+    return (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $Display $AgentId)
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
     return "ERROR: $($_.Exception.Message)"
@@ -58,12 +63,17 @@ function Invoke-CU([string[]]$Batch) {
 function Exit-Script([int]$code, [string]$status) {
   $st = if ($code -eq 0) { 'done' } elseif ($code -eq 9) { 'aborted' } else { 'error' }
   Write-Heartbeat 'exit' $st "code=$code $status"
-  if ($code -ne 0 -and $code -ne 9) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
+  if ($code -ne 0 -and $code -ne 9 -and $script:LeaseHeld) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
+  if ($script:LeaseHeld) {
+    $script:LeaseHeld = $false
+    Exit-CUScriptSession $runner $AgentId $Display
+  }
   Write-Host "RESULT: $status"
   exit $code
 }
 function Assert-Healthy {
   Write-Heartbeat $script:CurrentStep 'running'
+  if ($script:LeaseHeld) { Renew-CUScriptSession $runner $AgentId $Display 90 20 }
   if (Test-CUAborted $script:RepoRoot) { Exit-Script 9 'ABORTED_BY_USER' }
   if (-not (Get-Process -Name $script:GameProc -ErrorAction SilentlyContinue)) { Exit-Script 3 'GAME_NOT_RUNNING' }
   if (((Get-Date) - $script:StartTime).TotalMinutes -gt $MaxTotalMinutes) { Exit-Script 5 "TOTAL_TIMEOUT (>$MaxTotalMinutes min)" }
@@ -348,6 +358,16 @@ function Invoke-Retry {
 }
 
 Assert-Healthy
+try {
+  Write-Heartbeat 'acquire_lease' 'waiting' "display=$Display agent=$AgentId"
+  $null = Enter-CUScriptSession $runner $AgentId $Display '鳴潮' $script:RepoRoot 90 1800 {
+    Write-Heartbeat 'acquire_lease' 'waiting' "display=$Display waiting_for_other_game"
+  }
+  $script:LeaseHeld = $true
+} catch {
+  if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
+  Exit-Script 5 $_.Exception.Message
+}
 if ($StartWithRetry) { Invoke-Retry }
 
 function Start-Challenge {

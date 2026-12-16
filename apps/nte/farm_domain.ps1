@@ -14,7 +14,9 @@
   [int]$NavTimeoutSec = 140,
   [int]$MaxTotalMinutes = 30,
   # 目標螢幕：primary（預設）或 1 / secondary 等（與 computer_use.ps1 -Display 相同）
-  [string]$Display = 'primary'
+  [string]$Display = 'primary',
+  # 同螢幕多遊戲排隊用 AgentId（自動申請並續約 Display Lease，避免與其他遊戲腳本互搶前景）
+  [string]$AgentId = 'nte_farm'
 )
 
 # 異象界域多輪自動刷：戰鬥 → 依畫面寶箱標記（粉紅角菱形＋Nm）自動找寶箱 → 領紀念品 → 再次挑戰。
@@ -38,10 +40,13 @@ function Write-Heartbeat([string]$step, [string]$status = 'running', [string]$de
 }
 Write-Heartbeat 'startup' 'running'
 
+$script:LeaseHeld = $false
+
 function Invoke-CU([string[]]$Batch) {
-  # 直接在本程序呼叫 client（每次 ~50 ms），並支援 daemon 重啟退避重試與緊急中止偵測
+  # 直接在本程序呼叫 client（每次 ~50 ms），並支援 daemon 重啟退避重試、Display Lease 續約與緊急中止偵測
+  if ($script:LeaseHeld) { Renew-CUScriptSession $runner $AgentId $Display 90 20 }
   try {
-    return (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $Display)
+    return (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $Display $AgentId)
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
     return "ERROR: $($_.Exception.Message)"
@@ -52,12 +57,17 @@ function Invoke-CU([string[]]$Batch) {
 function Exit-Script([int]$code, [string]$status) {
   $st = if ($code -eq 0) { 'done' } elseif ($code -eq 9) { 'aborted' } else { 'error' }
   Write-Heartbeat 'exit' $st "code=$code $status"
-  if ($code -ne 0 -and $code -ne 9) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
+  if ($code -ne 0 -and $code -ne 9 -and $script:LeaseHeld) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
+  if ($script:LeaseHeld) {
+    $script:LeaseHeld = $false
+    Exit-CUScriptSession $runner $AgentId $Display
+  }
   Write-Host "RESULT: $status"
   exit $code
 }
 function Assert-Healthy {
   Write-Heartbeat $script:CurrentStep 'running'
+  if ($script:LeaseHeld) { Renew-CUScriptSession $runner $AgentId $Display 90 20 }
   if (Test-CUAborted $script:RepoRoot) { Exit-Script 9 'ABORTED_BY_USER' }
   if (-not (Get-Process -Name $script:GameProc -ErrorAction SilentlyContinue)) { Exit-Script 3 'GAME_NOT_RUNNING' }
   if (((Get-Date) - $script:StartTime).TotalMinutes -gt $MaxTotalMinutes) { Exit-Script 5 "TOTAL_TIMEOUT (>$MaxTotalMinutes min)" }
@@ -339,6 +349,16 @@ function Invoke-Retry {
 }
 
 Assert-Healthy
+try {
+  Write-Heartbeat 'acquire_lease' 'waiting' "display=$Display agent=$AgentId"
+  $null = Enter-CUScriptSession $runner $AgentId $Display 'NTE' $script:RepoRoot 90 1800 {
+    Write-Heartbeat 'acquire_lease' 'waiting' "display=$Display waiting_for_other_game"
+  }
+  $script:LeaseHeld = $true
+} catch {
+  if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
+  Exit-Script 5 $_.Exception.Message
+}
 if ($StartWithRetry) { Invoke-Retry }
 
 # 戰鬥段尾的 OCR：左上任務欄 + 上方「挑戰成功」橫幅
