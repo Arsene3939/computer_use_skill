@@ -1030,8 +1030,16 @@ switch ($Action) {
   'activate' {
     $w = Find-Window $Text
     if (-not $w) { throw "No window titled like '$Text'" }
+    $h = [IntPtr]$w.Hwnd
+    $alreadyOnTarget = $true
+    if ($region.D) {
+      $cx = ($w.Left + $w.Right) / 2; $cy = ($w.Top + $w.Bottom) / 2
+      $alreadyOnTarget = ($cx -ge $region.L -and $cx -lt $region.R -and $cy -ge $region.T -and $cy -lt $region.B)
+    }
+    $preemptBefore = [CU.UserPreempt]::PreemptCount
+    $alreadyFg = (-not $Maximize) -and $alreadyOnTarget -and (-not [CU.Native]::IsIconic($h)) -and ([CU.Native]::GetForegroundWindow() -eq $h)
     $ok = Set-WindowOnTarget $w
-    Start-Sleep -Milliseconds 300
+    if (-not ($alreadyFg -and ([CU.UserPreempt]::PreemptCount -eq $preemptBefore))) { Start-Sleep -Milliseconds 300 }
     Write-Output "activated: $($w.Title) on $($region.Name) (foreground=$ok)"
   }
 
