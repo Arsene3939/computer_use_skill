@@ -212,7 +212,6 @@ $workerScript = {
   $didWrite = $false
   $aborted = $false
   $preBatchFg = [IntPtr]::Zero
-  $preBatchPreemptCount = 0L
   try {
     $reader = New-Object IO.StreamReader($pipe, $utf8, $false, 65536, $true)
     $writer = New-Object IO.StreamWriter($pipe, $utf8, 65536, $true); $writer.AutoFlush = $true

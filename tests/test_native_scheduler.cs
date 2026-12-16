@@ -840,14 +840,15 @@ public class NativeSchedulerTestSuite {
       UserPreempt.LockDurationMs = 120;
       int restoreCalls = 0;
       int resumeCalls = 0;
-      DaemonScheduler.OnPreemptRestoreCallback = delegate { Interlocked.Increment(ref restoreCalls); };
+      ManualResetEventSlim restoredEvt = new ManualResetEventSlim(false);
+      DaemonScheduler.OnPreemptRestoreCallback = delegate { Interlocked.Increment(ref restoreCalls); restoredEvt.Set(); };
       DaemonScheduler.OnAgentResumeRestoreCallback = delegate { Interlocked.Increment(ref resumeCalls); };
       try {
         DaemonScheduler.SetPreBatchUserContext(new IntPtr(0x1234), 100, 100, true);
         Assert(DaemonScheduler.IsPreBatchOwnerThread(), "current thread should be pre-batch owner");
 
         UserPreempt.TriggerPreempt("keyboard");
-        Thread.Sleep(50);
+        Assert(restoredEvt.Wait(1000), "preempt restore callback should fire promptly");
         Assert(Volatile.Read(ref restoreCalls) == 1, "preempt should trigger restore callback once");
 
         // A second non-owner thread waits through User Lock expiry and must NOT consume the owner's resume checkpoint.
@@ -881,7 +882,7 @@ public class NativeSchedulerTestSuite {
       UserPreempt.ResetForTest();
       DaemonScheduler.ResetForTest();
       Assert(UserPreempt.PhysicalMouseSeq == 0, "PhysicalMouseSeq should start at 0");
-      long now = Environment.TickCount;
+      long now = UserPreempt.NowMs();
       UserPreempt.HandleMouseEvent(0x0200, 200, 300, 0, IntPtr.Zero, now);
       Assert(UserPreempt.PhysicalMouseSeq == 1, "PhysicalMouseSeq should increment to 1 on physical mouse event");
       UserPreempt.HandleMouseEvent(0x0200, 250, 350, 0, IntPtr.Zero, now + 50);
@@ -900,11 +901,13 @@ public class NativeSchedulerTestSuite {
       UserPreempt.LockDurationMs = 80;
       int restoreCalls = 0;
       int resumeCalls = 0;
-      DaemonScheduler.OnPreemptRestoreCallback = delegate () { Interlocked.Increment(ref restoreCalls); };
+      ManualResetEventSlim restoredEvt = new ManualResetEventSlim(false);
+      DaemonScheduler.OnPreemptRestoreCallback = delegate () { Interlocked.Increment(ref restoreCalls); restoredEvt.Set(); };
       DaemonScheduler.OnAgentResumeRestoreCallback = delegate () { Interlocked.Increment(ref resumeCalls); };
       try {
         DaemonScheduler.SetPreBatchUserContext(new IntPtr(0x1234), 100, 100, true);
         UserPreempt.TriggerPreempt("keyboard");
+        Assert(restoredEvt.Wait(1000), "first preempt restore should fire promptly");
         Thread.Sleep(140); // lock expires BEFORE owner calls WaitIfPreempted (simulates read-only wait/ocr step)
         Assert(!UserPreempt.IsPreempted(), "User Lock should have expired");
         Assert(Volatile.Read(ref restoreCalls) == 1, "restore should have fired once during lock");
@@ -916,8 +919,9 @@ public class NativeSchedulerTestSuite {
         Assert(!DaemonScheduler.HasPendingPreemptResume(), "pending preempt resume flag must be cleared after resume");
 
         // Verify a second preempt episode in the same batch triggers restore again (not stuck at 1)
+        restoredEvt.Reset();
         UserPreempt.TriggerPreempt("mouse");
-        Thread.Sleep(40);
+        Assert(restoredEvt.Wait(1000), "second preempt episode restore should fire promptly");
         Assert(Volatile.Read(ref restoreCalls) == 2, "second preempt episode in same batch must trigger restore again");
       } finally {
         DaemonScheduler.OnPreemptRestoreCallback = null;

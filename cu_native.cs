@@ -874,10 +874,12 @@ public static class DaemonScheduler {
     lock (_ctxLock) {
       if (!_hasPreBatchContext || _preBatchOwnerThreadId != Thread.CurrentThread.ManagedThreadId) return;
       Interlocked.Increment(ref _contextEpisodeGen);
-      try {
-        IntPtr fg = Native.GetForegroundWindow();
-        if (fg != IntPtr.Zero) _preBatchFg = fg;
-      } catch { }
+      if (_hasAgentCheckpoint) {
+        try {
+          IntPtr fg = Native.GetForegroundWindow();
+          if (fg != IntPtr.Zero) _preBatchFg = fg;
+        } catch { }
+      }
       if (UserPreempt.HasPhysicalMouse && (_physSeqAfterRestore < 0 || UserPreempt.PhysicalMouseSeq != _physSeqAfterRestore)) {
         _preBatchPhysX = UserPreempt.LastPhysicalMouseX;
         _preBatchPhysY = UserPreempt.LastPhysicalMouseY;
@@ -963,7 +965,8 @@ public static class DaemonScheduler {
       Native.POINT cur;
       bool gotCur = Native.GetCursorPos(out cur);
       IntPtr curFg = Native.GetForegroundWindow();
-      bool restored = false;
+      bool restoredCursor = false;
+      bool restoredFocus = false;
       if (_restoreCursorEnabled && hasPhys && gotCur) {
         if (IsDifferentDisplay(cur.X, cur.Y, px, py, dL, dT, dR, dB)) {
           if (!UserPreempt.IsPreempted() || UserPreempt.IsAborted || Interlocked.Read(ref _contextEpisodeGen) != expectedGen) return false;
@@ -973,7 +976,7 @@ public static class DaemonScheduler {
               _physSeqAfterRestore = UserPreempt.PhysicalMouseSeq;
             }
           }
-          restored = true;
+          restoredCursor = true;
         }
       }
       if (_restoreFocusEnabled && prevFg != IntPtr.Zero) {
@@ -992,22 +995,22 @@ public static class DaemonScheduler {
             if (IsDifferentDisplay(ax, ay, fcx, fcy, dL, dT, dR, dB)) {
               if (!UserPreempt.IsPreempted() || UserPreempt.IsAborted || Interlocked.Read(ref _contextEpisodeGen) != expectedGen) return false;
               Native.ForceForegroundRaw(prevFg, false);
-              restored = true;
+              restoredFocus = true;
             }
           }
         }
       }
-      if (restored) {
+      if (restoredCursor || restoredFocus) {
         lock (_ctxLock) {
           if (_hasPreBatchContext && Interlocked.Read(ref _contextEpisodeGen) == expectedGen) {
-            _agentCheckpointFg = curFg;
-            _agentCheckpointHasPos = gotCur;
-            if (gotCur) { _agentCheckpointX = cur.X; _agentCheckpointY = cur.Y; }
+            _agentCheckpointFg = restoredFocus ? curFg : IntPtr.Zero;
+            _agentCheckpointHasPos = restoredCursor && gotCur;
+            if (restoredCursor && gotCur) { _agentCheckpointX = cur.X; _agentCheckpointY = cur.Y; }
             _hasAgentCheckpoint = true;
           }
         }
       }
-      return restored;
+      return restoredCursor || restoredFocus;
     } catch { return false; }
   }
 

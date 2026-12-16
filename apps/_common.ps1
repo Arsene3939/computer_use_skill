@@ -44,6 +44,7 @@ function Enter-CUScriptSession(
   [int]$MaxWaitSec = 1800,
   [scriptblock]$OnWaiting = $null
 ) {
+  if (-not $AgentId) { throw 'Enter-CUScriptSession requires non-empty AgentId' }
   $deadline = (Get-Date).AddSeconds($MaxWaitSec)
   $lastLog = [datetime]::MinValue
   $qAgent = $AgentId -replace "'", "''"
@@ -71,10 +72,14 @@ function Enter-CUScriptSession(
         try {
           $actOut = ((& $RunnerPath -AgentId $AgentId -Display $Display -Batch "activate -Text '$qWin'" 2>&1) -join "`n")
           if ($actOut -like '*ABORTED_BY_USER*' -or ($RepoRoot -and (Test-CUAborted $RepoRoot))) {
+            Exit-CUScriptSession $RunnerPath $AgentId $Display
             throw 'ABORTED_BY_USER: emergency abort triggered during window handoff'
           }
         } catch {
-          if ($_.Exception.Message -like '*ABORTED_BY_USER*') { throw }
+          if ($_.Exception.Message -like '*ABORTED_BY_USER*') {
+            Exit-CUScriptSession $RunnerPath $AgentId $Display
+            throw
+          }
         }
       }
       return $true
