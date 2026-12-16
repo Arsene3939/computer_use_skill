@@ -1,6 +1,6 @@
 # Roadmap
 
-最後更新：2026-12-08
+最後更新：2026-12-16
 
 ## 現況
 
@@ -42,28 +42,30 @@ exit code：`0` 完成／`2` 找不到領獎點／`3` 遊戲未執行／`4` 開�
 - **Windows 單一桌面硬限制**：同一個 `WinSta0\Default` 桌面即使有多螢幕，仍共用 1 隻滑鼠游標（`SendInput`）、1 個前景焦點（`ForceForeground`）、1 個剪貼簿；Windows 虛擬桌面（Win+Tab）與 `CreateDesktop` 皆無法解除此限制。
 
 #### 單一 `cu_daemon` 升級為「多連線 ＋ 讀寫分離 ＋ 輸入排程器 ＋ 螢幕圍欄」
-- [ ] **多連線 Accept 與讀寫分離（RW Concurrency）**：
+- [x] **多連線 Accept 與讀寫分離（RW Concurrency）**：
   - `cu_daemon.ps1` 改支援多連線收件與背景 worker，避免單一耗時指令卡死整條 pipe。
   - **Read-Only 指令並行**：`screenshot`、`ocr`、`snapshot`、`find`、`pixel`、`wait_for`、`wait_change`、`wait_stable`、`wait_pixel`、`windows`、`screen_size` 可跨多螢幕同時執行、互不阻塞。
   - **Write / Input 指令序列化**：`click`、`drag`、`path`、`type`、`key`、`key_hold`、`scroll`、`activate`、`clipboard`、`launch` 統一進入 daemon 內部的 **Input Queue（單一 Mutex）** 依序執行。
-- [ ] **client 排隊與讀取逾時保護**：
+- [x] **client 排隊與讀取逾時保護**：
   - 修改 `run_in_session1.ps1`：區分「daemon 未啟動」與「連線排隊忙碌中」，消除 500 ms 誤判重啟；`Send-Request` 的 `ReadLine()` 改為非同步讀取＋逾時（預設約 60 秒），逾時強制重啟 daemon（結束舊程序、清 mutex），保持向下相容。
-- [ ] **螢幕租約（Screen Lease）與座標圍欄（Display Fence）**：
+- [x] **螢幕租約（Screen Lease）與座標圍欄（Display Fence）**：
   - 請求帶上 `-AgentId` 與 `-Display`，daemon 維護 `Display -> AgentId` 綁定表；所有寫入指令驗證 `(X, Y)` 與目標視窗是否落在綁定螢幕範圍內，越界直接拒絕（避免誤點其他螢幕或使用者終端機）。
-- [ ] **Per-Display／Per-Agent 狀態隔離**：
+- [x] **Per-Display／Per-Agent 狀態隔離**：
   - 將 `state\snapshot.json` 改為依螢幕或 Agent 分檔（如 `state\snapshot_<display>.json`），避免多 Agent 互相覆蓋導致 `click -Label` 點錯目標。
-- [ ] **交易鎖（Input Lease）與焦點保護**：
+- [x] **交易鎖（Input Lease）與焦點保護**：
   - 單一 `-Batch` 自動持有 Input Lock 直到整批完成（確保 `activate`＋`clipboard`＋`click`＋`type` 原子執行）。
   - 提供帶 TTL 的顯式租約指令（`__lock -Agent <id> -TtlSec <n>` / `__unlock`）供跨回合連續操作使用，TTL 到期自動釋放防死鎖。
   - 記錄各螢幕 `lastFocusedHwnd`，寫入前自動還原目標視窗焦點。
-- [ ] **OCR 等待加時限**：
+- [x] **OCR 等待加時限**：
+- [x] **使用者輸入最高優先權與 2 秒 Preempt Lock（`CU.UserPreempt`）**：
+  - 以低階 Hook（`WH_MOUSE_LL` + `WH_KEYBOARD_LL`）過濾自身 `SendInput`（`INJECTED` 旗標＋`CU_EXTRA_INFO` 標記），只要偵測到實體滑鼠移動／點擊或鍵盤按鍵，立即暫停正在執行的腳本輸入原語與 daemon `-Batch` 排程，並持有 2 秒滑動 Preempt Lock（含按鍵長按中斷自動放鍵防卡鍵），鎖定釋放後自動接續原操作與排程。
   - `computer_use.ps1` 與兩支 `marker_finder.ps1` 的 WinRT `task.Wait(-1)` 改為有限等待（如 10 秒），逾時當作讀不到。
 
 #### 減少桌面輸入競爭與架構擴充（搭配方案 A）
-- [ ] **方案 B — 不搶焦點／游標的無頭操作**：對一般桌面 App 在 `cu_native.cs` 擴充 UIA Pattern（`InvokePattern`、`ValuePattern.SetValue`、`TogglePattern`）；瀏覽器類任務改走獨立 profile 的 Playwright／CDP，減少 Input Queue 競爭。
+- [x] **方案 B — 不搶焦點／游標的無頭操作（UIA Pattern）**：已在 `cu_native.cs` 與 `computer_use.ps1` 實作 `uia_invoke`、`uia_set_value`、`uia_toggle`（`InvokePattern`、`ValuePattern.SetValue`、`TogglePattern`）；瀏覽器類獨立 profile Playwright／CDP 視後續任務需求整合。
 
 #### 遊戲腳本穩定性與觀測
-- [ ] **心跳檔**：腳本每步把時間、步驟、狀態寫到 `state\` 下，外部可依更新時間判斷是否卡死。
+- [x] **心跳檔**：`farm_sim.ps1`（`state\heartbeat_ww.json`）與 `farm_domain.ps1`（`state\heartbeat_nte.json`）已於各階段與健康檢查寫入時間、PID、步驟與狀態。
 - [ ] **腳本層再保險（視方案 A 落地後評估）**：若仍需最外層逾時保險，`Invoke-CU` 可提供外部程序逾時保護（需權衡另開 `powershell.exe` 每次 ~1.2 s 的延遲成本）。
 - [ ] **實機觸發防卡死機制**：刻意製造撞牆、被傳出副本等情境，確認偵測與應對如預期。
 

@@ -21,3 +21,8 @@ app-specific operational guides.
   and Codex stay in sync.
 - Keep personal account details, UIDs, display setups, and personal routines in
   `local\preference.md` — never commit personal data into shared guides.
+
+## Subagent dispatch & Emergency Abort rule
+- Whenever the main/managing agent dispatches subagents to run GUI automation tasks, it **must immediately inform the user of the Emergency Abort Hotkey** (default `Ctrl+Alt+Backspace`, configurable via `__abort_config -Hotkey <spec>`).
+- Pressing the Emergency Abort Hotkey immediately aborts all active and queued operations, releases held keys/buttons, writes `state\abort_event.json`, and returns `ABORTED_BY_USER`.
+- Any subagent receiving `ABORTED_BY_USER` must stop immediately without retrying and report to the managing agent; never clear (`__abort_clear`) or resume until the user explicitly confirms.

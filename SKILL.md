@@ -44,7 +44,7 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
 ## Actions
 | action | args | notes |
 |---|---|---|
-| snapshot | `[-Window t] [-IncludeText] [-NoAnnotate]` | UIA element list, labels saved to `state\snapshot.json` |
+| snapshot | `[-Window t] [-IncludeText] [-NoAnnotate]` | UIA element list, labels saved per-display/agent to `state\snapshot_[<agent>_]<display>.json` |
 | find | `-Name n [-Window t] [-ControlType c]` | exact > prefix > contains |
 | screenshot | `[-Out f] [-NoGrid] [-Rect r] [-Scale 0.5] [-Jpeg]` | grid in global coords, green cross = cursor |
 | ocr | `[-Text q] [-Rect r] [-Scale 1] [-Lang ja] [-Image f] [-OcrEngine auto\|oneocr\|rapidocr\|windows_ocr]` | lines (or matches of q) with global centers (OneOCR -> RapidOCR -> Windows.Media.Ocr); `-Image` reads a PNG file instead of the screen (`-Rect`/output in image pixels; e.g. an Android screencap) |
@@ -64,10 +64,15 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
 | launch / activate | `-Text s [-Maximize]` | `launch` accepts an app/shortcut name (resolves Desktop/Start-menu `.lnk` target `.exe` directly, then falls back to Start-menu `AppsFolder`) or a direct `.exe`/`.lnk` path; moves window to target display |
 | windows / screen_size / clipboard / wait | `-Mode get\|set -Text s` / `-Ms 500` | |
 | exec | `-Text "<command line>" [-Timeout 10]` | runs a console command **in the daemon's session** (Session 1) and prints output + `exit=N`; for CLIs that only see the interactive desktop (e.g. LDPlayer `ldconsole`/`ld.exe`). Output goes via a temp file (child processes may hold pipes open) |
-| (all) | `-Display primary\|secondary\|all\|<index>` | default primary |
+| uia_invoke / uia_set_value / uia_toggle | `-Name n` \| `-Label n` `[-Window t] [-ControlType c] [-Text s]` | headless UIA Pattern actions (no cursor move / no focus steal) |
+| (all) | `-Display primary\|secondary\|all\|<index> [-AgentId id] [-NoFence] [-OcrTimeoutMs 10000] [-RestoreCursor] [-RestoreFocus] [-StrictPreemptGuard]` | default primary; write coords are fenced to target display unless `-NoFence`; `-RestoreCursor`/`-RestoreFocus` return cursor & foreground window focus to user's monitor; `-StrictPreemptGuard` aborts click if preempt changed window |
 
-Daemon: `run_in_session1.ps1 -Daemon status|start|stop|restart` (**restart after editing `cu_native.cs`**);
-log in `state\daemon.log`.
+Daemon: `run_in_session1.ps1 -Daemon status|start|stop|restart` (**restart after editing `cu_native.cs`**); supports multi-connection RW concurrency, `-TimeoutSec 60` async read timeout with auto-restart, on-demand non-focus-stealing corner Status HUD (visible only while an agent task is running or aborted; `__hud -On|-Off`), automatic log rotation (>10 MB) + 7-day screenshot cleanup + hook auto-rehook (`__preempt_rehook`), cross-monitor cursor & window focus restore (enabled by default; `__preempt_config -RestoreCursor true|false -RestoreFocus true|false`), `__lease`/`__release`/`__leases`/`__lock`/`__unlock`/`__status`/`__preempt_status`, a **0.5s (500ms) physical user input preempt lock** (any real mouse movement/click or keypress immediately pauses active scripts and batches for 0.5s before resuming; configurable via `__preempt_config -Ms <n>`), and an **Emergency Abort Hotkey** (default `Ctrl+Alt+Backspace`, configurable via `__abort_config -Hotkey <spec>`; `__abort` / `__abort_status` / `__abort_clear`); log in `state\daemon.log`.
+
+## Emergency Abort & Subagent Notification (Mandatory)
+- **Before/immediately after dispatching subagents** (or starting any background automation task), the managing/main agent **MUST output a clear message telling the user the Emergency Abort Hotkey** (default `Ctrl+Alt+Backspace`, or the currently configured hotkey from `__abort_status`), explaining that pressing it immediately aborts all active/queued operations and notifies the managing agent.
+- **When the Emergency Abort Hotkey is pressed**: the daemon immediately cancels active waits/queues, releases held keys/buttons, writes `state\abort_event.json`, and returns `ERROR: ABORTED_BY_USER` (exit code `2` from `run_in_session1.ps1`, exit code `9` from game scripts).
+- **Subagent & managing agent handling**: any subagent or script receiving `ABORTED_BY_USER` **must stop immediately without retrying** and report back to the managing agent. The managing agent must inform the user that automation was aborted and **must not call `__abort_clear` or resume** until the user explicitly confirms.
 
 ## Rules of thumb
 - Coordinates are **global** physical pixels; use grid labels / element list / OCR centers, not pixels of a scaled image.
@@ -91,8 +96,7 @@ log in `state\daemon.log`.
 - PowerShell `[Math]::Min(1, $x)` picks the int overload - use `1.0`.
 - `-Rect` is `x,y,width,height` (not x2,y2).
 - In `-Batch` strings quote comma args: `"ocr -Rect '0,0,800,600'"` (unquoted -> argument conversion error).
-- The daemon serves one command at a time: while a long `wait_for` runs, other calls fail with
-  "daemon did not come up". Keep long waits ≤ ~170 s per call (shell calls >180 s get backgrounded) or wait for them to finish.
+- The daemon serves up to 16 concurrent connections: read-only commands (`screenshot`, `ocr`, `wait_for`, etc.) and headless UIA actions run in parallel without blocking input, while write/input commands serialize through the FIFO input queue. Keep shell calls ≤ ~170 s when possible (shell calls >180 s get backgrounded).
 - Only one display detected -> `DisplaySwitch.exe /extend`.
 
 ## Iterating on this skill

@@ -109,8 +109,10 @@ function Initialize-WWOcr {
   }
   $script:WWOcr = $eng
 }
-function Wait-WWWinRT($op, [type]$t) {
-  $task = $script:WWAsTask.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(-1) | Out-Null; return $task.Result
+function Wait-WWWinRT($op, [type]$t, [int]$timeoutMs = 10000) {
+  $task = $script:WWAsTask.MakeGenericMethod($t).Invoke($null, @($op))
+  if (-not $task.Wait($timeoutMs)) { return $null }
+  return $task.Result
 }
 
 # 回傳距離（double）或 $null。$ix/$iy 為圖示中心（截圖座標）

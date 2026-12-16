@@ -32,19 +32,37 @@ $rng = [System.Random]::new()
 $script:StartTime = Get-Date
 $script:GameProc = 'Client-Win64-Shipping'
 
+. (Join-Path (Split-Path $PSScriptRoot -Parent) '_common.ps1')
+$script:RepoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+$script:HeartbeatFile = Join-Path $script:RepoRoot 'state\heartbeat_ww.json'
+$script:CurrentStep = 'init'
+function Write-Heartbeat([string]$step, [string]$status = 'running', [string]$detail = '') {
+  $script:CurrentStep = $step
+  Write-CUHeartbeat $script:HeartbeatFile 'wuthering_waves/farm_sim.ps1' $script:StartTime $step $status $detail
+}
+Write-Heartbeat 'startup' 'running'
+
 function Invoke-CU([string[]]$Batch) {
-  # 直接在本程序呼叫 client（每次 ~50 ms）；舊做法每次另開 powershell.exe 要 ~1.2 s，戰鬥段之間會明顯停頓
-  try { $out = & $runner -Batch @Batch 2>&1 } catch { $out = "ERROR: $_" }
-  return ($out -join "`n")
+  # 直接在本程序呼叫 client（每次 ~50 ms），並支援 daemon 重啟退避重試與緊急中止偵測
+  try {
+    return (Invoke-CUBatch $runner $Batch $script:RepoRoot 2)
+  } catch {
+    if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
+    return "ERROR: $($_.Exception.Message)"
+  }
 }
 
 # ---------- 防卡死 ----------
 function Exit-Script([int]$code, [string]$status) {
-  if ($code -ne 0) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
+  $st = if ($code -eq 0) { 'done' } elseif ($code -eq 9) { 'aborted' } else { 'error' }
+  Write-Heartbeat 'exit' $st "code=$code $status"
+  if ($code -ne 0 -and $code -ne 9) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
   Write-Host "RESULT: $status"
   exit $code
 }
 function Assert-Healthy {
+  Write-Heartbeat $script:CurrentStep 'running'
+  if (Test-CUAborted $script:RepoRoot) { Exit-Script 9 'ABORTED_BY_USER' }
   if (-not (Get-Process -Name $script:GameProc -ErrorAction SilentlyContinue)) { Exit-Script 3 'GAME_NOT_RUNNING' }
   if (((Get-Date) - $script:StartTime).TotalMinutes -gt $MaxTotalMinutes) { Exit-Script 5 "TOTAL_TIMEOUT (>$MaxTotalMinutes min)" }
 }

@@ -3,14 +3,17 @@
   Local "computer use" toolkit for Windows - no external dependencies (PowerShell 5.1 + .NET + Win32).
   Eyes  : screenshot (grid) / snapshot (UI Automation element list + numbered Set-of-Mark boxes)
   Hands : SendInput mouse & keyboard with real move events (reliable in WinUI apps such as the new Paint)
-  Extras: target by -Label (from last snapshot) or -Name (live UIA lookup), wait_for, launch, windows,
-          activate, clipboard.
+  Headless: uia_invoke / uia_set_value / uia_toggle (UI Automation patterns without moving cursor or stealing focus)
+  Safety: UserPreempt 0.5s (500ms) physical mouse/keyboard preempt lock, per-display snapshot isolation, and display coordinate fence.
 
 .EXAMPLES
   .\computer_use.ps1 snapshot                         # annotated screenshot + element list (labels)
   .\computer_use.ps1 snapshot -Window "Paint"         # only windows whose title/process contains text
   .\computer_use.ps1 click -Label 12                  # click element #12 of the last snapshot
   .\computer_use.ps1 click -Name "Text" -Window "Paint"   # find element by name (exact > prefix > contains)
+  .\computer_use.ps1 uia_invoke -Name "Save" -Window "Notepad"
+  .\computer_use.ps1 uia_set_value -Name "Search" -Text "hello"
+  .\computer_use.ps1 uia_toggle -Name "Word Wrap"
   .\computer_use.ps1 find  -Name "Save"               # list matching elements, no click
   .\computer_use.ps1 type  -Text "hello" -Name "Search" -Clear -Enter
   .\computer_use.ps1 wait_for -Condition window  -Text "Notepad" -Timeout 10
@@ -27,7 +30,8 @@ param(
   [Parameter(Position = 0, Mandatory = $true)]
   [ValidateSet('screenshot', 'snapshot', 'find', 'screen_size', 'cursor_position', 'move', 'move_rel', 'click', 'right_click',
     'double_click', 'drag', 'path', 'circle', 'type', 'key', 'key_hold', 'scroll', 'wait', 'wait_for', 'activate', 'launch',
-    'windows', 'clipboard', 'ocr', 'ocr_status', 'click_text', 'wait_change', 'wait_stable', 'pixel', 'wait_pixel', 'exec')]
+    'windows', 'clipboard', 'ocr', 'ocr_status', 'click_text', 'wait_change', 'wait_stable', 'pixel', 'wait_pixel', 'exec',
+    'uia_invoke', 'uia_set_value', 'uia_toggle')]
   [string]$Action,
   [int]$X = -999999, [int]$Y = -999999, [int]$X2, [int]$Y2,   # global coords (may be negative on multi-monitor)
   [int]$Label = 0,
@@ -78,7 +82,18 @@ param(
   [string]$Mode = 'get',
   [int]$Steps = 20,
   # Which display to work on: primary (default), secondary, all, or an index (0 = primary)
-  [string]$Display = 'primary'
+  [string]$Display = 'primary',
+  # Multi-agent isolation: optional agent identifier for snapshot isolation & lease checks
+  [string]$AgentId = '',
+  # Disable display coordinate fence check for this command
+  [switch]$NoFence,
+  # Finite WinRT OCR wait timeout in milliseconds (prevents infinite hang)
+  [int]$OcrTimeoutMs = 10000,
+  # Cross-monitor cursor & window focus restore after write actions (when user is on another display)
+  [switch]$RestoreCursor,
+  [switch]$RestoreFocus,
+  # Abort click if user preemption changed the top-level window under the target point
+  [switch]$StrictPreemptGuard
 )
 
 $ErrorActionPreference = 'Stop'
@@ -98,13 +113,14 @@ if (-not ('CU.Uia' -as [type])) {
   Add-Type -Path $dll
 }
 [CU.Native]::InitDpi()
+[CU.UserPreempt]::EnsureStarted()
 Add-Type -AssemblyName System.Drawing
 
 # ---------- target display region (global virtual-desktop coordinates) ----------
 $displays = @([CU.Native]::Displays())
 function Get-Region {
   switch -Regex ($Display) {
-    '^all$' { return [pscustomobject]@{ Name = 'all displays'; L = [CU.Native]::VX; T = [CU.Native]::VY; R = [CU.Native]::VX + [CU.Native]::VW; B = [CU.Native]::VY + [CU.Native]::VH; D = $null } }
+    '^all$' { return [pscustomobject]@{ Name = 'all displays'; Key = 'all'; L = [CU.Native]::VX; T = [CU.Native]::VY; R = [CU.Native]::VX + [CU.Native]::VW; B = [CU.Native]::VY + [CU.Native]::VH; D = $null } }
     '^primary$' { $d = $displays[0] }
     '^secondary$' {
       $d = $displays | Where-Object { -not $_.Primary } | Select-Object -First 1
@@ -113,13 +129,134 @@ function Get-Region {
     '^\d+$' { $d = $displays[[int]$Display] }
     default { throw "Bad -Display '$Display' (secondary|primary|all|<index>)" }
   }
-  return [pscustomobject]@{ Name = "display $($d.Index) $($d.Device)"; L = $d.Bounds.Left; T = $d.Bounds.Top; R = $d.Bounds.Right; B = $d.Bounds.Bottom; D = $d }
+  return [pscustomobject]@{ Name = "display $($d.Index) $($d.Device)"; Key = "display$($d.Index)"; L = $d.Bounds.Left; T = $d.Bounds.Top; R = $d.Bounds.Right; B = $d.Bounds.Bottom; D = $d }
 }
 $region = Get-Region
 function Get-Elements([bool]$withText) { @([CU.Uia]::Collect($Window, $withText, $region.L, $region.T, $region.R, $region.B)) }
 
+# ---------- per-display / per-agent snapshot isolation ----------
 $stateDir = Join-Path $PSScriptRoot 'state'
-$snapFile = Join-Path $stateDir 'snapshot.json'
+$dispKey = $region.Key
+$safeAgent = if ($AgentId) { $AgentId -replace '[^A-Za-z0-9_.-]', '_' } else { '' }
+$snapFile = if ($safeAgent) { Join-Path $stateDir "snapshot_${safeAgent}_${dispKey}.json" } else { Join-Path $stateDir "snapshot_${dispKey}.json" }
+$legacySnapFile = Join-Path $stateDir 'snapshot.json'
+
+function Get-SnapshotFileForRead {
+  if (Test-Path $snapFile) { return $snapFile }
+  if (Test-Path $legacySnapFile) { return $legacySnapFile }
+  return $null
+}
+
+# ---------- display fence & focus tracking ----------
+$explicitDisplay = $PSBoundParameters.ContainsKey('Display')
+function Assert-PointInFence([int]$px, [int]$py) {
+  if ($NoFence) { return }
+  # Always reject coordinates outside the virtual desktop (e.g. uninitialized sentinel coords).
+  $vErr = [CU.DaemonScheduler]::CheckFence($px, $py, [CU.Native]::VX, [CU.Native]::VY, ([CU.Native]::VX + [CU.Native]::VW), ([CU.Native]::VY + [CU.Native]::VH), 'virtual desktop')
+  if ($vErr) { throw $vErr }
+  # Always prevent writes from landing on a display leased by another agent.
+  $dKeys = [string[]]@($displays | ForEach-Object { "display$($_.Index)" })
+  $dL = [int[]]@($displays | ForEach-Object { $_.Bounds.Left })
+  $dT = [int[]]@($displays | ForEach-Object { $_.Bounds.Top })
+  $dR = [int[]]@($displays | ForEach-Object { $_.Bounds.Right })
+  $dB = [int[]]@($displays | ForEach-Object { $_.Bounds.Bottom })
+  $lErr = [CU.DaemonScheduler]::CheckPointLease($px, $py, $AgentId, $dKeys, $dL, $dT, $dR, $dB)
+  if ($lErr) { throw $lErr }
+  # Enforce strict single-display fence when -AgentId or explicit -Display is specified.
+  if ($region.D -and ($AgentId -or $explicitDisplay)) {
+    $err = [CU.DaemonScheduler]::CheckFence($px, $py, $region.L, $region.T, $region.R, $region.B, $region.Name)
+    if ($err) { throw $err }
+  }
+}
+
+function Get-TopWindowAt([int]$px, [int]$py) {
+  $pt = New-Object CU.Native+POINT; $pt.X = $px; $pt.Y = $py
+  $hw = [CU.Native]::WindowFromPoint($pt)
+  if ($hw -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
+  return [CU.Native]::GetAncestor($hw, 2)
+}
+
+function Record-PointFocus([int]$px, [int]$py) {
+  if (-not $region.D) { return }
+  $h = Get-TopWindowAt $px $py
+  if ($h -ne [IntPtr]::Zero) { [CU.DaemonScheduler]::RecordFocus($dispKey, $h.ToInt64(), $AgentId) }
+}
+
+function Guard-PreemptTarget([int]$px, [int]$py, [IntPtr]$hwndBefore, [long]$preemptBefore) {
+  [CU.UserPreempt]::ThrowIfAborted()
+  if ([CU.UserPreempt]::PreemptCount -eq $preemptBefore -and -not [CU.UserPreempt]::IsPreempted()) { return }
+  [CU.UserPreempt]::WaitIfPreempted() | Out-Null
+  $hwndAfter = Get-TopWindowAt $px $py
+  if ($hwndBefore -ne [IntPtr]::Zero -and $hwndAfter -ne $hwndBefore) {
+    if ($StrictPreemptGuard) {
+      throw "PREEMPT_TARGET_CHANGED: top-level window at ($px,$py) changed during user preemption"
+    }
+    if ($AgentId -and [CU.Native]::IsWindow($hwndBefore) -and [CU.Native]::IsWindowVisible($hwndBefore) -and -not [CU.Native]::IsIconic($hwndBefore)) {
+      [CU.Native]::ForceForeground($hwndBefore, $false) | Out-Null
+      Start-Sleep -Milliseconds 60
+    }
+  }
+}
+
+$script:InitialForegroundHwnd = [CU.Native]::GetForegroundWindow()
+$script:InitialPreemptCount = [CU.UserPreempt]::PreemptCount
+
+function Restore-CursorIfRequested {
+  if (-not $RestoreCursor -and -not $RestoreFocus) { return }
+  if ([CU.UserPreempt]::PreemptCount -ne $script:InitialPreemptCount -or [CU.UserPreempt]::IsPreempted() -or [CU.UserPreempt]::IsAborted) { return }
+  if ($displays.Count -lt 2) { return }
+  $cur = New-Object CU.Native+POINT
+  if (-not [CU.Native]::GetCursorPos([ref]$cur)) { return }
+  $dL = [int[]]@($displays | ForEach-Object { $_.Bounds.Left })
+  $dT = [int[]]@($displays | ForEach-Object { $_.Bounds.Top })
+  $dR = [int[]]@($displays | ForEach-Object { $_.Bounds.Right })
+  $dB = [int[]]@($displays | ForEach-Object { $_.Bounds.Bottom })
+  if ($RestoreCursor -and [CU.UserPreempt]::HasPhysicalMouse) {
+    $px = [CU.UserPreempt]::LastPhysicalMouseX
+    $py = [CU.UserPreempt]::LastPhysicalMouseY
+    if ([CU.DaemonScheduler]::IsDifferentDisplay($cur.X, $cur.Y, $px, $py, $dL, $dT, $dR, $dB)) {
+      [CU.Native]::RestoreCursorSilent($px, $py)
+    }
+  }
+  $prevFg = $script:InitialForegroundHwnd
+  if (($RestoreFocus -or $RestoreCursor) -and $prevFg -ne [IntPtr]::Zero) {
+    if ([CU.Native]::IsWindow($prevFg) -and [CU.Native]::IsWindowVisible($prevFg) -and -not [CU.Native]::IsIconic($prevFg) -and [CU.Native]::GetForegroundWindow() -ne $prevFg) {
+      $fr = New-Object CU.Native+RECT
+      if ([CU.Native]::GetWindowRect($prevFg, [ref]$fr)) {
+        $fcx = [int](($fr.Left + $fr.Right) / 2)
+        $fcy = [int](($fr.Top + $fr.Bottom) / 2)
+        if ([CU.DaemonScheduler]::IsDifferentDisplay($cur.X, $cur.Y, $fcx, $fcy, $dL, $dT, $dR, $dB)) {
+          [CU.Native]::ForceForeground($prevFg, $false) | Out-Null
+        }
+      }
+    }
+  }
+}
+
+function Restore-DisplayFocus {
+  if (-not $region.D) { return }
+  $saved = [CU.DaemonScheduler]::GetLastFocus($dispKey, $AgentId)
+  if ($saved -eq 0) { return }
+  $h = [IntPtr]$saved
+  if (-not [CU.Native]::IsWindow($h) -or -not [CU.Native]::IsWindowVisible($h) -or [CU.Native]::IsIconic($h)) { return }
+  $fg = [CU.Native]::GetForegroundWindow()
+  if ($fg -eq $h) { return }
+  # Without -AgentId, only restore if foreground moved to a DIFFERENT display (don't override manual same-display switch).
+  if (-not $AgentId -and $fg -ne [IntPtr]::Zero) {
+    $fr = New-Object CU.Native+RECT
+    if ([CU.Native]::GetWindowRect($fg, [ref]$fr)) {
+      $fcx = ($fr.Left + $fr.Right) / 2; $fcy = ($fr.Top + $fr.Bottom) / 2
+      if ($fcx -ge $region.L -and $fcx -lt $region.R -and $fcy -ge $region.T -and $fcy -lt $region.B) { return }
+    }
+  }
+  $r = New-Object CU.Native+RECT
+  if ([CU.Native]::GetWindowRect($h, [ref]$r)) {
+    $cx = ($r.Left + $r.Right) / 2; $cy = ($r.Top + $r.Bottom) / 2
+    if ($cx -ge $region.L -and $cx -lt $region.R -and $cy -ge $region.T -and $cy -lt $region.B) {
+      [CU.Native]::ForceForeground($h, $false) | Out-Null
+    }
+  }
+}
 
 # ---------- helpers ----------
 function Get-ScreenSize { @([CU.Native]::GetSystemMetrics(0), [CU.Native]::GetSystemMetrics(1)) }
@@ -144,9 +281,10 @@ function Find-Elements([string]$query, [bool]$withText) {
 # Resolve the target point from -Label / -Name / -X -Y. Returns $null when none was given.
 function Resolve-Target {
   if ($Label -gt 0) {
-    if (-not (Test-Path $snapFile)) { throw 'No snapshot yet - run "snapshot" first.' }
-    $e = (Get-Content $snapFile -Raw -Encoding UTF8 | ConvertFrom-Json) | Where-Object { $_.Label -eq $Label } | Select-Object -First 1
-    if (-not $e) { throw "Label $Label not found in last snapshot." }
+    $sf = Get-SnapshotFileForRead
+    if (-not $sf) { throw 'No snapshot yet - run "snapshot" first.' }
+    $e = (Get-Content $sf -Raw -Encoding UTF8 | ConvertFrom-Json) | Where-Object { $_.Label -eq $Label } | Select-Object -First 1
+    if (-not $e) { throw "Label $Label not found in last snapshot ($sf)." }
     Write-Host "-> [$Label] $($e.Type) `"$($e.Name)`" @ ($($e.X),$($e.Y))"
     return [pscustomobject]@{ X = [int]$e.X; Y = [int]$e.Y }
   }
@@ -162,9 +300,27 @@ function Resolve-Target {
   return $null
 }
 
+# Resolve target name/window/controlType for headless UIA pattern commands (supports -Name or -Label).
+function Resolve-UiaQuery {
+  if ($Label -gt 0) {
+    $sf = Get-SnapshotFileForRead
+    if (-not $sf) { throw 'No snapshot yet - run "snapshot" first.' }
+    $e = (Get-Content $sf -Raw -Encoding UTF8 | ConvertFrom-Json) | Where-Object { $_.Label -eq $Label } | Select-Object -First 1
+    if (-not $e) { throw "Label $Label not found in last snapshot ($sf)." }
+    return [pscustomobject]@{
+      Window = if ($Window) { $Window } else { [string]$e.Window }
+      Name = [string]$e.Name
+      ControlType = if ($ControlType) { $ControlType } else { [string]$e.Type }
+    }
+  }
+  if (-not $Name) { throw "$Action needs -Name or -Label" }
+  return [pscustomobject]@{ Window = $Window; Name = $Name; ControlType = $ControlType }
+}
+
 function Invoke-Hold {
   # Runs -HoldAction while the mouse button is still down (used by path -HoldAt).
   foreach ($step in @($HoldAction -split ';' | Where-Object { $_ })) {
+    [CU.UserPreempt]::WaitIfPreempted() | Out-Null
     $kind, $arg = $step -split ':', 2
     switch ($kind.Trim().ToLower()) {
       'wheel' { [CU.Native]::Wheel([int]$arg) }
@@ -177,14 +333,21 @@ function Invoke-Hold {
 }
 
 function Invoke-Path([int[][]]$pts) {
+  foreach ($pt in $pts) { Assert-PointInFence $pt[0] $pt[1] }
+  [CU.UserPreempt]::WaitIfPreempted() | Out-Null
   [CU.Native]::Move($pts[0][0], $pts[0][1]); Start-Sleep -Milliseconds 50
+  [CU.UserPreempt]::WaitIfPreempted() | Out-Null
   [CU.Native]::LeftDown(); Start-Sleep -Milliseconds 50
-  if ($HoldAction -and $HoldAt -eq 0) { Invoke-Hold }
-  for ($i = 1; $i -lt $pts.Count; $i++) {
-    [CU.Native]::GlideTo($pts[$i - 1][0], $pts[$i - 1][1], $pts[$i][0], $pts[$i][1], $Steps)
-    if ($HoldAction -and $HoldAt -eq $i) { Invoke-Hold }
+  try {
+    if ($HoldAction -and $HoldAt -eq 0) { Invoke-Hold }
+    for ($i = 1; $i -lt $pts.Count; $i++) {
+      [CU.Native]::GlideTo($pts[$i - 1][0], $pts[$i - 1][1], $pts[$i][0], $pts[$i][1], $Steps)
+      if ($HoldAction -and $HoldAt -eq $i) { Invoke-Hold }
+    }
+    Start-Sleep -Milliseconds 50
+  } finally {
+    [CU.Native]::LeftUp()
   }
-  Start-Sleep -Milliseconds 50; [CU.Native]::LeftUp()
 }
 
 $vkMap = @{
@@ -201,10 +364,40 @@ function Get-Vk([string]$n) {
 }
 function Send-Keys([string]$combo, [int]$holdMs = 20) {
   $vks = @($combo -split '\+' | ForEach-Object { Get-Vk $_.Trim() })
-  foreach ($vk in $vks) { [CU.Native]::Key($vk, $false); Start-Sleep -Milliseconds 20 }
-  if ($holdMs -gt 20) { Start-Sleep -Milliseconds ($holdMs - 20) }
-  [array]::Reverse($vks)
-  foreach ($vk in $vks) { [CU.Native]::Key($vk, $true); Start-Sleep -Milliseconds 20 }
+  $rev = @($vks); [array]::Reverse($rev)
+  $down = New-Object Collections.Generic.List[uint16]
+  try {
+    # Press combo atomically; if user preempts mid-chord, release partial modifiers and retry cleanly after 2s lock.
+    while ($true) {
+      [CU.UserPreempt]::WaitIfPreempted() | Out-Null
+      $interrupted = $false
+      foreach ($vk in $vks) {
+        if ([CU.UserPreempt]::IsPreempted()) { $interrupted = $true; break }
+        [CU.Native]::Key($vk, $false)
+        $down.Add($vk)
+        Start-Sleep -Milliseconds 20
+      }
+      if (-not $interrupted) { break }
+      for ($k = $down.Count - 1; $k -ge 0; $k--) { [CU.Native]::Key($down[$k], $true) }
+      $down.Clear()
+    }
+    $remaining = $holdMs - 20
+    while ($remaining -gt 0) {
+      [CU.UserPreempt]::ThrowIfAborted()
+      if ([CU.UserPreempt]::IsPreempted()) {
+        # Release held keys immediately so physical user input is never jammed by stuck keys.
+        for ($k = $down.Count - 1; $k -ge 0; $k--) { [CU.Native]::Key($down[$k], $true) }
+        $down.Clear()
+        [CU.UserPreempt]::WaitIfPreempted() | Out-Null
+        foreach ($vk in $vks) { [CU.Native]::Key($vk, $false); $down.Add($vk); Start-Sleep -Milliseconds 10 }
+      }
+      $slice = [Math]::Min(25, $remaining)
+      Start-Sleep -Milliseconds $slice
+      $remaining -= $slice
+    }
+  } finally {
+    for ($k = $down.Count - 1; $k -ge 0; $k--) { [CU.Native]::Key($down[$k], $true); Start-Sleep -Milliseconds 20 }
+  }
 }
 
 function Find-Window([string]$q) {
@@ -223,7 +416,9 @@ function Set-WindowOnTarget($w) {
     if (-not $inside -or $Maximize) { [CU.Native]::MoveToDisplay($h, $region.D, $Maximize.IsPresent) }
   }
   elseif ($Maximize) { [CU.Native]::ShowWindow($h, 3) | Out-Null }
-  [CU.Native]::ForceForeground($h, $false)
+  $ok = [CU.Native]::ForceForeground($h, $false)
+  if ($region.D) { [CU.DaemonScheduler]::RecordFocus($dispKey, $w.Hwnd, $AgentId) }
+  return $ok
 }
 
 # Capture area: -Rect "x,y,w,h" (global) or the whole target display
@@ -340,9 +535,9 @@ function Initialize-WinOcr([string]$langTag = '') {
   $global:CU_OcrEngines[$key] = $eng
   return $eng
 }
-function Wait-WinRT($op, [type]$t) {
+function Wait-WinRT($op, [type]$t, [int]$timeoutMs = $OcrTimeoutMs) {
   $task = $global:CU_AsTask.MakeGenericMethod($t).Invoke($null, @($op))
-  $task.Wait(-1) | Out-Null
+  if (-not $task.Wait($timeoutMs)) { return $null }
   return $task.Result
 }
 
@@ -508,6 +703,7 @@ function Get-OcrLines {
           return $lines
         } catch {
           $oneErr = $_.Exception.Message
+
         }
       } else {
         $oneErr = [CU.OneOcr]::LastError
@@ -562,10 +758,18 @@ function Get-OcrLines {
       if ($disposeWinBmp) { $winBmp.Dispose() }
     }
     $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
-    $dec = Wait-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
-    $sb = Wait-WinRT ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-    $res = Wait-WinRT ($eng.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
-    $sb.Dispose(); $ms.Dispose()
+    $sb = $null
+    try {
+      $dec = Wait-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+      if ($null -eq $dec) { return @() }
+      $sb = Wait-WinRT ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+      if ($null -eq $sb) { return @() }
+      $res = Wait-WinRT ($eng.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
+      if ($null -eq $res) { return @() }
+    } finally {
+      if ($null -ne $sb) { $sb.Dispose() }
+      $ms.Dispose()
+    }
     $lines = @()
     foreach ($line in $res.Lines) {
       $words = @(foreach ($wd in $line.Words) {
@@ -635,8 +839,10 @@ switch ($Action) {
     $els = Get-Elements $IncludeText.IsPresent
     $tree = $sw.Elapsed.TotalSeconds
     New-Item -ItemType Directory -Force $stateDir | Out-Null
+    $tmpSnap = "$snapFile.tmp.$PID.$([Guid]::NewGuid().ToString('N'))"
     $els | Where-Object { $_.Label -gt 0 } | Select-Object Label, Type, Name, X, Y, Window, State |
-      ConvertTo-Json -Depth 3 | Set-Content $snapFile -Encoding UTF8
+      ConvertTo-Json -Depth 3 | Set-Content $tmpSnap -Encoding UTF8
+    Move-Item -Path $tmpSnap -Destination $snapFile -Force
     $annot = if ($NoAnnotate) { $null } else {
       {
         param($g, $w, $h)
@@ -654,7 +860,7 @@ switch ($Action) {
     $file = Save-Screen 'snap' $annot
     Write-Output "screenshot: $file"
     Write-Output "region: $($region.Name) ($($region.L),$($region.T))-($($region.R),$($region.B)) - all coordinates are global"
-    Write-Output ("{0} elements ({1:N2}s UIA scan). Labels saved for -Label." -f $els.Count, $tree)
+    Write-Output ("{0} elements ({1:N2}s UIA scan). Labels saved to {2} for -Label." -f $els.Count, $tree, (Split-Path -Leaf $snapFile))
     $wins = [CU.Uia]::Windows()
     Write-Output "`nWindows (top -> bottom):"
     foreach ($w in $wins) { Write-Output ("  {0}{1} [{2}, {3}] ({4},{5})-({6},{7})" -f $(if ($w.Foreground) { '* ' } else { '  ' }), $w.Title, $w.Process, $w.State, $w.Left, $w.Top, $w.Right, $w.Bottom) }
@@ -680,6 +886,7 @@ switch ($Action) {
   'cursor_position' { $p = New-Object CU.Native+POINT; [CU.Native]::GetCursorPos([ref]$p) | Out-Null; Write-Output "$($p.X),$($p.Y)" }
 
   'move_rel' {
+    Restore-DisplayFocus
     $dx = if ($X -eq -999999) { 0 } else { $X }
     $dy = if ($Y -eq -999999) { 0 } else { $Y }
     [CU.Native]::MoveRel($dx, $dy, $Steps)
@@ -688,17 +895,48 @@ switch ($Action) {
   { $_ -in 'move', 'click', 'right_click', 'double_click' } {
     $pt = Resolve-Target
     if (-not $pt) { throw "$Action needs -X/-Y, -Label or -Name" }
+    Assert-PointInFence $pt.X $pt.Y
+    [CU.UserPreempt]::WaitIfPreempted() | Out-Null
+    $hwndBefore = Get-TopWindowAt $pt.X $pt.Y
+    $preemptBefore = [CU.UserPreempt]::PreemptCount
     switch ($Action) {
       'move' { [CU.Native]::Move($pt.X, $pt.Y) }
-      'click' { [CU.Native]::Click($pt.X, $pt.Y) }
-      'right_click' { [CU.Native]::RightClick($pt.X, $pt.Y) }
-      'double_click' { [CU.Native]::Click($pt.X, $pt.Y); Start-Sleep -Milliseconds 60; [CU.Native]::Click($pt.X, $pt.Y) }
+      'click' {
+        [CU.Native]::Move($pt.X, $pt.Y)
+        Guard-PreemptTarget $pt.X $pt.Y $hwndBefore $preemptBefore
+        [CU.Native]::Click($pt.X, $pt.Y)
+        Record-PointFocus $pt.X $pt.Y
+      }
+      'right_click' {
+        [CU.Native]::Move($pt.X, $pt.Y)
+        Guard-PreemptTarget $pt.X $pt.Y $hwndBefore $preemptBefore
+        [CU.Native]::RightClick($pt.X, $pt.Y)
+        Record-PointFocus $pt.X $pt.Y
+      }
+      'double_click' {
+        while ($true) {
+          [CU.UserPreempt]::WaitIfPreempted() | Out-Null
+          $c0 = [CU.UserPreempt]::PreemptCount
+          $h0 = Get-TopWindowAt $pt.X $pt.Y
+          [CU.Native]::Click($pt.X, $pt.Y)
+          Start-Sleep -Milliseconds 60
+          if ([CU.UserPreempt]::PreemptCount -ne $c0 -or [CU.UserPreempt]::IsPreempted()) {
+            Guard-PreemptTarget $pt.X $pt.Y $h0 $c0
+            continue
+          }
+          [CU.Native]::Click($pt.X, $pt.Y)
+          break
+        }
+        Record-PointFocus $pt.X $pt.Y
+      }
     }
+    Restore-CursorIfRequested
   }
 
   'drag' { Invoke-Path @(@($X, $Y), @($X2, $Y2)) }
   'path' {
     $pts = @($Points -split ';' | Where-Object { $_ } | ForEach-Object { $a = $_ -split ','; , @([int]$a[0], [int]$a[1]) })
+    if ($pts.Count -lt 2) { throw 'path needs -Points "x,y;x,y;..." (at least 2 points)' }
     Invoke-Path $pts
   }
   'circle' {
@@ -709,23 +947,37 @@ switch ($Action) {
   'type' {
     # optional target: click it first (like Windows-MCP Type), then optional clear / enter
     $pt = Resolve-Target
-    if ($pt) { [CU.Native]::Click($pt.X, $pt.Y); Start-Sleep -Milliseconds 300 }
+    if ($pt) {
+      Assert-PointInFence $pt.X $pt.Y
+      [CU.Native]::Click($pt.X, $pt.Y); Record-PointFocus $pt.X $pt.Y; Start-Sleep -Milliseconds 300
+    } else {
+      Restore-DisplayFocus
+    }
     if ($Clear) { Send-Keys 'ctrl+a'; Send-Keys 'backspace' }
     foreach ($c in $Text.ToCharArray()) { [CU.Native]::TypeChar($c); Start-Sleep -Milliseconds 15 }
     if ($Enter) { Send-Keys 'enter' }
   }
 
-  'key' { Send-Keys $Keys }
+  'key' { Restore-DisplayFocus; Send-Keys $Keys }
   'key_hold' {
     if (-not $Keys) { throw 'key_hold needs -Keys' }
+    Restore-DisplayFocus
     Send-Keys $Keys $Ms
   }
   'scroll' {
     $pt = Resolve-Target
-    if ($pt) { [CU.Native]::Move($pt.X, $pt.Y) }
+    if ($pt) { Assert-PointInFence $pt.X $pt.Y; [CU.Native]::Move($pt.X, $pt.Y) }
     [CU.Native]::Wheel($Amount)
   }
-  'wait' { Start-Sleep -Milliseconds $Ms }
+  'wait' {
+    $rem = $Ms
+    while ($rem -gt 0) {
+      [CU.UserPreempt]::ThrowIfAborted()
+      $sl = [Math]::Min(50, $rem)
+      Start-Sleep -Milliseconds $sl
+      $rem -= $sl
+    }
+  }
 
   'exec' {
     # Run a console command line in THIS session (via the daemon: Session 1) and print its output.
@@ -753,6 +1005,7 @@ switch ($Action) {
     if (-not $Text) { throw 'wait_for needs -Text' }
     $deadline = (Get-Date).AddSeconds($Timeout); $q = $Text.ToLower()
     while ($true) {
+      [CU.UserPreempt]::ThrowIfAborted()
       $hit = $null
       switch ($Condition) {
         'window' { $hit = [CU.Uia]::Windows() | Where-Object { $_.Title.ToLower().Contains($q) } | Select-Object -First 1 }
@@ -913,7 +1166,15 @@ switch ($Action) {
       Start-Sleep -Milliseconds 250
     }
     $h = $m[$Index - 1]
+    Assert-PointInFence $h.X $h.Y
+    [CU.UserPreempt]::WaitIfPreempted() | Out-Null
+    $hb = Get-TopWindowAt $h.X $h.Y
+    $pb = [CU.UserPreempt]::PreemptCount
+    [CU.Native]::Move($h.X, $h.Y)
+    Guard-PreemptTarget $h.X $h.Y $hb $pb
     [CU.Native]::Click($h.X, $h.Y)
+    Record-PointFocus $h.X $h.Y
+    Restore-CursorIfRequested
     Write-Output "clicked '$Text' @ ($($h.X),$($h.Y)) in line `"$($h.Line)`"$(if ($m.Count -gt 1) { " ($($m.Count) matches)" })"
   }
 
@@ -921,6 +1182,7 @@ switch ($Action) {
     # wait until the capture area differs from how it looked when this command started
     $base = Get-Thumb; $deadline = (Get-Date).AddSeconds($Timeout); $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
+      [CU.UserPreempt]::ThrowIfAborted()
       Start-Sleep -Milliseconds 80
       $d = [CU.Img]::Diff($base, (Get-Thumb))
       if ($d -ge $Threshold) { Write-Output ("changed after {0} ms (diff {1:P1})" -f $sw.ElapsedMilliseconds, $d); break }
@@ -933,6 +1195,7 @@ switch ($Action) {
     $prev = Get-Thumb; $deadline = (Get-Date).AddSeconds($Timeout); $sw = [Diagnostics.Stopwatch]::StartNew()
     $still = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
+      [CU.UserPreempt]::ThrowIfAborted()
       Start-Sleep -Milliseconds 100
       $cur = Get-Thumb
       if ([CU.Img]::Diff($prev, $cur) -ge $Threshold) { $still.Restart() }
@@ -953,11 +1216,27 @@ switch ($Action) {
     if (-not $Color -or $X -eq -999999) { throw 'wait_pixel needs -X -Y -Color RRGGBB' }
     $want = $Color.TrimStart('#').ToUpper(); $deadline = (Get-Date).AddSeconds($Timeout); $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
+      [CU.UserPreempt]::ThrowIfAborted()
       $c = [CU.Img]::Pixel($X, $Y)
       $match = [CU.Img]::ColorDistance($c, $want) -le $Tolerance
       if ($match -ne $Not.IsPresent) { Write-Output "OK after $($sw.ElapsedMilliseconds) ms: $X,$Y is $c"; break }
       if ((Get-Date) -gt $deadline) { throw "TIMEOUT after ${Timeout}s: $X,$Y is $c" }
       Start-Sleep -Milliseconds 50
     }
+  }
+
+  'uia_invoke' {
+    $q = Resolve-UiaQuery
+    Write-Output ([CU.Uia]::InvokePatternAction($q.Window, $q.Name, $q.ControlType, $region.L, $region.T, $region.R, $region.B))
+  }
+
+  'uia_set_value' {
+    $q = Resolve-UiaQuery
+    Write-Output ([CU.Uia]::SetValuePatternAction($q.Window, $q.Name, $q.ControlType, $Text, $region.L, $region.T, $region.R, $region.B))
+  }
+
+  'uia_toggle' {
+    $q = Resolve-UiaQuery
+    Write-Output ([CU.Uia]::TogglePatternAction($q.Window, $q.Name, $q.ControlType, $region.L, $region.T, $region.R, $region.B))
   }
 }
