@@ -6,31 +6,108 @@
 .DESCRIPTION
   First call starts the daemon via an elevated, headless (conhost --headless) Task Scheduler task:
   elevated because UIPI drops input from a medium-integrity process when an elevated window is in
-  front; headless because a visible console would cover the target app. Later calls only talk to the
-  named pipe \\.\pipe\cu_daemon.
+  front; headless because a visible console would cover the target app. Later calls talk to the
+  multi-connection named pipe \\.\pipe\cu_daemon with queue-aware connect retries and async read
+  timeout protection (default 60s, auto-restarting a hung daemon on timeout).
 
 .EXAMPLE
   .\run_in_session1.ps1 click -X 100 -Y 200                 # one command, same args as computer_use.ps1
   .\run_in_session1.ps1 -Batch "click_text -Text '開始'" "wait_stable" "screenshot -Scale 0.5"
+  .\run_in_session1.ps1 -AgentId worker1 -TimeoutSec 90 -Batch "snapshot -Display 1" "click -Label 3 -Display 1"
   .\run_in_session1.ps1 -Daemon status|start|stop|restart   # restart after editing cu_native.cs
 #>
 $ErrorActionPreference = 'Stop'
 $dir = $PSScriptRoot
 $pipeName = 'cu_daemon'
 $taskName = 'ClaudeComputerUse_Daemon'
+$pidFile = Join-Path $dir 'state\daemon.pid'
+$singletonMutex = 'Global\cu_daemon_singleton'
 
-function Send-Request([string[]]$lines, [int]$connectMs = 500) {
-  $c = New-Object IO.Pipes.NamedPipeClientStream('.', $pipeName, 'InOut')
-  try { $c.Connect($connectMs) } catch { $c.Dispose(); return $null }
+function Test-DaemonAlive {
+  $m = $null
+  try {
+    if ([Threading.Mutex]::TryOpenExisting($singletonMutex, [ref]$m)) {
+      if ($null -ne $m) { $m.Dispose() }
+      return $true
+    }
+  } catch [UnauthorizedAccessException] {
+    # Mutex exists in another integrity context -> daemon IS running
+    return $true
+  } catch {}
+  return $false
+}
+
+function Stop-HungDaemon {
+  $pids = New-Object Collections.Generic.List[int]
+  if (Test-Path $pidFile) {
+    $raw = (Get-Content -Path $pidFile -Raw -ErrorAction SilentlyContinue)
+    if ($raw -and $raw.Trim() -match '^\d+$') { $pids.Add([int]$raw.Trim()) }
+  }
+  try {
+    $procs = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -like '*cu_daemon.ps1*' }
+    foreach ($p in $procs) {
+      if (-not $pids.Contains([int]$p.ProcessId)) { $pids.Add([int]$p.ProcessId) }
+    }
+  } catch {}
+  foreach ($procId in $pids) {
+    try { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue } catch {}
+  }
+  Remove-Item -Path $pidFile -ErrorAction SilentlyContinue
+  $waitEnd = (Get-Date).AddSeconds(3)
+  while ((Get-Date) -lt $waitEnd -and (Test-DaemonAlive)) { Start-Sleep -Milliseconds 100 }
+}
+
+function Send-Request([string[]]$lines, [int]$connectMs = 5000, [int]$timeoutSec = 60) {
+  $connectDeadline = (Get-Date).AddMilliseconds($connectMs)
+  $c = $null
+  while ($true) {
+    $remConn = [int][Math]::Max(100, ($connectDeadline - (Get-Date)).TotalMilliseconds)
+    $attemptMs = [Math]::Min(500, $remConn)
+    $cand = New-Object IO.Pipes.NamedPipeClientStream('.', $pipeName, 'InOut', [IO.Pipes.PipeOptions]::Asynchronous)
+    try {
+      $cand.Connect($attemptMs)
+      $c = $cand
+      break
+    } catch {
+      $cand.Dispose()
+      if (-not (Test-DaemonAlive)) { return $null }
+      if ((Get-Date) -ge $connectDeadline) {
+        throw "DAEMON_BUSY_TIMEOUT: daemon is running but pipe did not accept within ${connectMs}ms"
+      }
+      Start-Sleep -Milliseconds 100
+    }
+  }
+
   $utf8 = New-Object Text.UTF8Encoding($false)
-  $w = New-Object IO.StreamWriter($c, $utf8, 65536, $true); $w.AutoFlush = $true
-  $r = New-Object IO.StreamReader($c, $utf8, $false, 65536, $true)
-  foreach ($l in $lines) { $w.WriteLine($l) }
-  $w.WriteLine('<<END>>')
-  $out = New-Object Collections.Generic.List[string]
-  while ($true) { $l = $r.ReadLine(); if ($null -eq $l -or $l -eq '<<END>>') { break }; $out.Add($l) }
-  $c.Dispose()
-  return , $out
+  try {
+    $w = New-Object IO.StreamWriter($c, $utf8, 65536, $true); $w.AutoFlush = $true
+    $r = New-Object IO.StreamReader($c, $utf8, $false, 65536, $true)
+    foreach ($l in $lines) { $w.WriteLine($l) }
+    $w.WriteLine('<<END>>')
+
+    $out = New-Object Collections.Generic.List[string]
+    $readDeadline = (Get-Date).AddSeconds($timeoutSec)
+    while ($true) {
+      $remMs = [int]($readDeadline - (Get-Date)).TotalMilliseconds
+      if ($remMs -le 0) { throw "DAEMON_READ_TIMEOUT: no response within ${timeoutSec}s" }
+      $readTask = $r.ReadLineAsync()
+      if (-not $readTask.Wait($remMs)) {
+        throw "DAEMON_READ_TIMEOUT: no response within ${timeoutSec}s"
+      }
+      $l = $readTask.Result
+      if ($null -eq $l -or $l -eq '<<END>>') { break }
+      if ($l -like '<<HEARTBEAT:*>>') {
+        # Daemon is alive (waiting on user preemption or input queue) -> extend read deadline
+        $readDeadline = (Get-Date).AddSeconds($timeoutSec)
+        continue
+      }
+      $out.Add($l)
+    }
+    return , $out
+  } finally {
+    $c.Dispose()
+  }
 }
 
 function Start-Daemon {
@@ -45,7 +122,9 @@ function Start-Daemon {
   Start-ScheduledTask -TaskName $taskName
   $deadline = (Get-Date).AddSeconds(30)
   while ((Get-Date) -lt $deadline) {
-    if (Send-Request @('__ping') 300) { return }
+    try {
+      if (Send-Request @('__ping') 400 5) { return }
+    } catch {}
     Start-Sleep -Milliseconds 200
   }
   throw "daemon did not come up - see $(Join-Path $dir 'state\daemon.log')"
@@ -57,22 +136,63 @@ function ConvertTo-Arg([string]$s) {
   return "'" + ($s -replace "'", "''") + "'"
 }
 
-# legacy option from the per-call task bridge: drop "-WaitSec <n>" (the pipe has no time limit)
-$args = @(for ($i = 0; $i -lt $args.Count; $i++) { if ("$($args[$i])" -eq '-WaitSec') { $i++ } else { $args[$i] } })
+# Parse client-level options while preserving full backward compatibility with positional computer_use args.
+$timeoutSec = 60
+$clientAgentId = ''
+$clientDisplay = ''
+$clientRestoreCursor = $false
+$clientStrictPreempt = $false
+$forceDaemon = $false
+$cleanArgs = New-Object Collections.Generic.List[string]
+for ($i = 0; $i -lt $args.Count; $i++) {
+  $a = "$($args[$i])"
+  if ($a -ieq '-TimeoutSec' -and ($i + 1) -lt $args.Count) {
+    $timeoutSec = [Math]::Max(5, [int]$args[++$i])
+  } elseif ($a -ieq '-WaitSec' -and ($i + 1) -lt $args.Count) {
+    # legacy option from the per-call task bridge: use as read timeout if larger than default
+    $w = [int]$args[++$i]
+    if ($w -gt $timeoutSec) { $timeoutSec = $w }
+  } elseif ($a -ieq '-UseDaemon') {
+    $forceDaemon = $true
+  } elseif ($a -ieq '-RestoreCursor' -and $cleanArgs.Count -eq 0) {
+    $clientRestoreCursor = $true
+  } elseif ($a -ieq '-StrictPreemptGuard' -and $cleanArgs.Count -eq 0) {
+    $clientStrictPreempt = $true
+  } elseif ($a -ieq '-AgentId' -and ($i + 1) -lt $args.Count -and $cleanArgs.Count -eq 0) {
+    $clientAgentId = "$($args[++$i])"
+    $forceDaemon = $true
+  } elseif ($a -ieq '-Display' -and ($i + 1) -lt $args.Count -and $cleanArgs.Count -eq 0) {
+    $clientDisplay = "$($args[++$i])"
+  } else {
+    $cleanArgs.Add($a)
+  }
+}
+$args = $cleanArgs.ToArray()
 
-# already on the interactive desktop -> no daemon needed
-if ([Diagnostics.Process]::GetCurrentProcess().SessionId -ne 0 -and $args.Count -and $args[0] -notin '-Batch', '-Daemon') {
+# already on the interactive desktop -> direct call unless -Batch / -Daemon / -UseDaemon / -AgentId
+if (-not $forceDaemon -and [Diagnostics.Process]::GetCurrentProcess().SessionId -ne 0 -and $args.Count -and $args[0] -notin '-Batch', '-Daemon') {
   & (Join-Path $dir 'computer_use.ps1') @args
   return
 }
 
 if ($args.Count -ge 2 -and $args[0] -eq '-Daemon') {
   switch ($args[1]) {
-    'status' { $r = Send-Request @('__ping'); if ($r) { $r } else { 'daemon not running' } }
-    'start' { if (-not (Send-Request @('__ping'))) { Start-Daemon }; 'daemon running' }
-    'stop' { $r = Send-Request @('__stop'); if ($r) { $r } else { 'daemon not running' } }
+    'status' {
+      if (-not (Test-DaemonAlive)) { 'daemon not running'; break }
+      try { $r = Send-Request @('__status') 2000 10; if ($r) { $r } else { 'daemon not running' } }
+      catch { "daemon busy or unresponsive: $($_.Exception.Message)" }
+    }
+    'start' { if (-not (Test-DaemonAlive)) { Start-Daemon }; 'daemon running' }
+    'stop' {
+      if (-not (Test-DaemonAlive)) { 'daemon not running'; break }
+      try { $r = Send-Request @('__stop') 2000 10; if ($r) { $r } else { 'daemon not running' } }
+      catch { Stop-HungDaemon; 'daemon force-stopped' }
+    }
     'restart' {
-      if (Send-Request @('__stop')) { Start-Sleep -Milliseconds 500 }
+      if (Test-DaemonAlive) {
+        try { $null = Send-Request @('__stop') 2000 10; Start-Sleep -Milliseconds 500 } catch { Stop-HungDaemon }
+        if (Test-DaemonAlive) { Stop-HungDaemon }
+      }
       Start-Daemon; 'daemon restarted'
     }
   }
@@ -82,7 +202,65 @@ if ($args.Count -ge 2 -and $args[0] -eq '-Daemon') {
 $lines = if ($args.Count -and $args[0] -eq '-Batch') { @($args | Select-Object -Skip 1) }
 else { , ((@($args) | ForEach-Object { ConvertTo-Arg "$_" }) -join ' ') }
 
-$res = Send-Request $lines
-if ($null -eq $res) { Start-Daemon; $res = Send-Request $lines }
+if ($clientAgentId) {
+  $quotedAgent = ConvertTo-Arg $clientAgentId
+  $lines = @($lines | ForEach-Object {
+    if ($_ -match '^__' -or $_ -match '(?i)(?:^|\s)-AgentId\b') { $_ }
+    else { "$_ -AgentId $quotedAgent" }
+  })
+}
+if ($clientDisplay) {
+  $quotedDisp = ConvertTo-Arg $clientDisplay
+  $lines = @($lines | ForEach-Object {
+    if ($_ -match '^__' -or $_ -match '(?i)(?:^|\s)-Display\b') { $_ }
+    else { "$_ -Display $quotedDisp" }
+  })
+}
+if ($clientRestoreCursor) {
+  $lines = @($lines | ForEach-Object {
+    if ($_ -match '^__' -or $_ -match '(?i)(?:^|\s)-RestoreCursor\b') { $_ }
+    else { "$_ -RestoreCursor" }
+  })
+}
+if ($clientStrictPreempt) {
+  $lines = @($lines | ForEach-Object {
+    if ($_ -match '^__' -or $_ -match '(?i)(?:^|\s)-StrictPreemptGuard\b') { $_ }
+    else { "$_ -StrictPreemptGuard" }
+  })
+}
+
+# Auto-extend read timeout for batches containing long -Timeout / -Ms waits (e.g. wait_for -Timeout 540).
+$sumWaitSec = 0
+foreach ($ln in $lines) {
+  foreach ($m in [regex]::Matches($ln, '(?i)(?:^|\s)-Timeout\s+(\d+(?:\.\d+)?)')) {
+    $sumWaitSec += [int][Math]::Ceiling([double]$m.Groups[1].Value)
+  }
+  foreach ($m in [regex]::Matches($ln, '(?i)(?:^|\s)-Ms\s+(\d+)')) {
+    $sumWaitSec += [int][Math]::Ceiling(([int]$m.Groups[1].Value) / 1000.0)
+  }
+}
+if ($sumWaitSec -gt 0 -and ($sumWaitSec + 30) -gt $timeoutSec) { $timeoutSec = $sumWaitSec + 30 }
+
+$res = $null
+try {
+  $res = Send-Request $lines 5000 $timeoutSec
+  if ($null -eq $res) {
+    Start-Daemon
+    $res = Send-Request $lines 5000 $timeoutSec
+  }
+} catch {
+  $msg = $_.Exception.Message
+  if ($msg -like 'DAEMON_READ_TIMEOUT*') {
+    Write-Warning "$msg -> force-restarting cu_daemon..."
+    Stop-HungDaemon
+    try { Start-Daemon } catch { Write-Warning "daemon restart failed: $_" }
+    Write-Output "ERROR: $msg (daemon force-restarted)"
+    exit 1
+  }
+  Write-Output "ERROR: $msg"
+  exit 1
+}
+
 $res
+if ($res | Where-Object { $_ -like '*ABORTED_BY_USER*' }) { exit 2 }
 if ($res | Where-Object { $_ -like 'ERROR: *' }) { exit 1 }
