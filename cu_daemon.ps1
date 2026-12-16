@@ -316,6 +316,10 @@ $workerScript = {
         $inputToken = [CU.DaemonScheduler]::EnterInputSection($batchAgent, 600000, $onQueueBeat, 5000)
         $preBatchFg = [CU.Native]::GetForegroundWindow()
         $preBatchPreemptCount = [CU.UserPreempt]::PreemptCount
+        $hasPhys = [CU.UserPreempt]::HasPhysicalMouse
+        $px = if ($hasPhys) { [CU.UserPreempt]::LastPhysicalMouseX } else { 0 }
+        $py = if ($hasPhys) { [CU.UserPreempt]::LastPhysicalMouseY } else { 0 }
+        [CU.DaemonScheduler]::SetPreBatchUserContext($preBatchFg, $px, $py, $hasPhys)
       } catch [OperationCanceledException] {
         Sync-WorkerAbortFile
         $writer.WriteLine((Format-AbortError))
@@ -511,7 +515,10 @@ $workerScript = {
   }
   catch { Write-WorkerLog "connection error: $_" }
   finally {
-    if ($inputToken) { [CU.DaemonScheduler]::ExitInputSection($inputToken) }
+    if ($inputToken) {
+      [CU.DaemonScheduler]::ClearPreBatchUserContext()
+      [CU.DaemonScheduler]::ExitInputSection($inputToken)
+    }
     if ($isTaskConn) { [CU.DaemonScheduler]::DecrementActiveTaskWorkers() | Out-Null }
     try { $pipe.Dispose() } catch {}
     [CU.DaemonScheduler]::DecrementActiveWorkers() | Out-Null
