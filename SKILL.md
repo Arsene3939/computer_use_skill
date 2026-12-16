@@ -80,6 +80,10 @@ Daemon: `run_in_session1.ps1 -Daemon status|start|stop|restart` (**restart after
 - **When the Emergency Abort Hotkey is pressed**: the daemon immediately cancels active waits/queues, releases held keys/buttons, writes `state\abort_event.json`, and returns `ERROR: ABORTED_BY_USER` (exit code `2` from `run_in_session1.ps1`, exit code `9` from game scripts).
 - **Subagent & managing agent handling**: any subagent or script receiving `ABORTED_BY_USER` **must stop immediately without retrying** and report back to the managing agent. The managing agent must inform the user that automation was aborted and **must not call `__abort_clear` or resume** until the user explicitly confirms.
 
+## Same-Monitor Multi-Game Interleaving (Display Lease Lock)
+- `apps\wuthering_waves\farm_sim.ps1` and `apps\nte\farm_domain.ps1` automatically acquire a script-level Display Lease (`__lease -Agent <id> -Display <disp> -TtlSec 90`), auto-renew it every 20s during execution, bring their own game window to the foreground on handoff, and release it (`__release`) on exit or abort.
+- If multiple game daily subagents share the **same monitor**, each subagent must hold `__lease -Agent <id> -Display primary -TtlSec 90` (waiting on `DISPLAY_LEASE_CONFLICT` if another game is active), call `activate -Text "<game>"` before interacting, and call `__release -Agent <id> -Display primary` when finishing or yielding between segments — preventing cross-game misclicks while still allowing dual-monitor parallelism on separate displays (`-Display primary` vs `-Display secondary`).
+
 ## Rules of thumb
 - Coordinates are **global** physical pixels; use grid labels / element list / OCR centers, not pixels of a scaled image.
 - `-Text`/`-Window` match **substrings** - pass the full window title, or you may hit the terminal.

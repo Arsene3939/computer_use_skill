@@ -753,6 +753,201 @@ public class NativeSchedulerTestSuite {
       Assert(UserPreempt.WaitingCount == 0, "WaitingCount must return to 0 after exit");
     });
 
+    RunScenario(57, "Same-monitor multi-game handoff: WuWa holds display0 lease, NTE waits on conflict then acquires cleanly on release", delegate () {
+      string r1 = DaemonScheduler.AcquireDisplayLease("display0", "ww_farm_1001", 90);
+      Assert(r1.IndexOf("leased") >= 0, "WuWa acquires display0: " + r1);
+      DaemonScheduler.RecordFocus("display0", 1111, "ww_farm_1001");
+
+      // NTE tries to acquire display0 while WuWa is mid-farm -> blocked cleanly
+      bool conflict = false;
+      try { DaemonScheduler.AcquireDisplayLease("display0", "nte_farm_2002", 90); }
+      catch (InvalidOperationException ex) { conflict = ex.Message.IndexOf("DISPLAY_LEASE_CONFLICT") >= 0; }
+      Assert(conflict, "NTE must receive DISPLAY_LEASE_CONFLICT while WuWa holds display0");
+
+      // WuWa renews mid-run and still owns display0
+      DaemonScheduler.AcquireDisplayLease("display0", "ww_farm_1001", 90);
+      Assert(DaemonScheduler.CheckDisplayLease("display0", "ww_farm_1001") == null, "WuWa keeps ownership");
+      Assert(DaemonScheduler.CheckDisplayLease("display0", "nte_farm_2002") != null, "NTE still blocked before release");
+
+      // WuWa finishes and releases display0 -> NTE acquires immediately and records its own focus
+      DaemonScheduler.ReleaseDisplayLease("ww_farm_1001", "display0");
+      string r2 = DaemonScheduler.AcquireDisplayLease("display0", "nte_farm_2002", 90);
+      Assert(r2.IndexOf("leased") >= 0, "NTE acquires display0 after handoff: " + r2);
+      DaemonScheduler.RecordFocus("display0", 2222, "nte_farm_2002");
+      Assert(DaemonScheduler.GetLastFocus("display0", "nte_farm_2002") == 2222, "NTE focus recorded cleanly");
+    });
+
+    RunScenario(58, "Same-monitor intruder protection & crash recovery: un-leased commands blocked, TTL auto-expires on crash", delegate () {
+      DaemonScheduler.AcquireDisplayLease("display0", "ww_farm_1001", 1);
+      // Un-leased ad-hoc command (empty agentId) on primary display must be blocked
+      string err = DaemonScheduler.CheckDisplayLease("display0", "");
+      Assert(err != null && err.IndexOf("DISPLAY_LEASE_DENIED") >= 0, "un-leased intruder must be blocked");
+      // Meanwhile, display1 (second monitor) remains completely free for parallel execution
+      Assert(DaemonScheduler.CheckDisplayLease("display1", "hsr_agent") == null, "display1 must stay unblocked");
+      // Simulate WuWa crashing without calling Release -> TTL expires after 1s and NTE can acquire
+      Thread.Sleep(1150);
+      string r2 = DaemonScheduler.AcquireDisplayLease("display0", "nte_farm_2002", 90);
+      Assert(r2.IndexOf("leased") >= 0, "NTE recovers display0 after crashed script TTL expiry");
+    });
+
+    RunScenario(59, "Acquiring User Lock mid-batch immediately triggers cursor+focus restore ONCE per preempt episode", delegate () {
+      int restoreCalls = 0;
+      var evt = new ManualResetEventSlim(false);
+      DaemonScheduler.OnPreemptRestoreCallback = delegate () {
+        Interlocked.Increment(ref restoreCalls);
+        evt.Set();
+      };
+      DaemonScheduler.SetPreBatchUserContext(new IntPtr(1234), -500, 300, true);
+
+      // First physical preempt fires immediate restore
+      UserPreempt.TriggerPreempt("keyboard");
+      Assert(evt.Wait(1000), "preempt restore must fire promptly when user acquires User Lock");
+      Assert(Volatile.Read(ref restoreCalls) == 1, "must fire once on first preempt");
+
+      // Additional mouse/key events during the same User Lock episode must NOT snap back repeatedly
+      UserPreempt.TriggerPreempt("mouse");
+      UserPreempt.TriggerPreempt("mouse");
+      Thread.Sleep(60);
+      Assert(Volatile.Read(ref restoreCalls) == 1, "must not repeatedly snap back during same lock episode");
+
+      // After lock expires and agent resumes, agent checkpoint (window+cursor) is restored before next batch step!
+      int agentResumeCalls = 0;
+      DaemonScheduler.OnAgentResumeRestoreCallback = delegate () { Interlocked.Increment(ref agentResumeCalls); };
+      UserPreempt.ResetForTest(); // simulate lock expired
+      evt.Reset();
+      DaemonScheduler.RefreshPreBatchUserContextOnResume();
+      Assert(Volatile.Read(ref agentResumeCalls) == 1, "agent checkpoint must be restored when batch resumes");
+      UserPreempt.TriggerPreempt("mouse");
+      Assert(evt.Wait(1000), "new preempt episode after resume must trigger restore again");
+      Assert(Volatile.Read(ref restoreCalls) == 2, "must fire once for second episode");
+
+      DaemonScheduler.ClearPreBatchUserContext();
+    });
+
+    RunScenario(60, "User Lock when no agent batch is active does NOT trigger spurious restore", delegate () {
+      int restoreCalls = 0;
+      DaemonScheduler.OnPreemptRestoreCallback = delegate () { Interlocked.Increment(ref restoreCalls); };
+      Assert(!DaemonScheduler.HasActivePreBatchContext, "no active pre-batch context");
+      UserPreempt.TriggerPreempt("mouse");
+      Thread.Sleep(60);
+      Assert(Volatile.Read(ref restoreCalls) == 0, "must not restore when no agent batch is active");
+    });
+
+    // Scenario 61: WaitIfPreempted auto-resume runs RefreshPreBatchUserContextOnResume ONLY on owner thread
+    RunScenario(61, "WaitIfPreempted auto-resume invokes resume checkpoint ONLY on batch owner thread", delegate {
+      UserPreempt.ResetForTest();
+      DaemonScheduler.ResetForTest();
+      UserPreempt.LockDurationMs = 120;
+      int restoreCalls = 0;
+      int resumeCalls = 0;
+      ManualResetEventSlim restoredEvt = new ManualResetEventSlim(false);
+      DaemonScheduler.OnPreemptRestoreCallback = delegate { Interlocked.Increment(ref restoreCalls); restoredEvt.Set(); };
+      DaemonScheduler.OnAgentResumeRestoreCallback = delegate { Interlocked.Increment(ref resumeCalls); };
+      try {
+        DaemonScheduler.SetPreBatchUserContext(new IntPtr(0x1234), 100, 100, true);
+        Assert(DaemonScheduler.IsPreBatchOwnerThread(), "current thread should be pre-batch owner");
+
+        UserPreempt.TriggerPreempt("keyboard");
+        Assert(restoredEvt.Wait(1000), "preempt restore callback should fire promptly");
+        Assert(Volatile.Read(ref restoreCalls) == 1, "preempt should trigger restore callback once");
+
+        // A second non-owner thread waits through User Lock expiry and must NOT consume the owner's resume checkpoint.
+        bool nonOwnerSawOwner = true;
+        bool nonOwnerWaited = false;
+        Thread other = new Thread(delegate () {
+          nonOwnerSawOwner = DaemonScheduler.IsPreBatchOwnerThread();
+          nonOwnerWaited = UserPreempt.WaitIfPreempted(1000);
+        });
+        other.Start();
+        other.Join(2000);
+        Assert(!nonOwnerSawOwner, "other thread must not be reported as pre-batch owner");
+        Assert(nonOwnerWaited, "other thread should have waited during User Lock");
+        Assert(Volatile.Read(ref resumeCalls) == 0, "non-owner thread waking from WaitIfPreempted must NOT consume owner resume checkpoint");
+
+        // Trigger a brief second lock and let the owner thread wake from WaitIfPreempted -> must invoke resume callback.
+        UserPreempt.LockDurationMs = 80;
+        UserPreempt.TriggerPreempt("keyboard");
+        bool ownerWaited = UserPreempt.WaitIfPreempted(1000);
+        Assert(ownerWaited, "owner thread should wait during User Lock");
+        Assert(Volatile.Read(ref resumeCalls) == 1, "owner thread waking from WaitIfPreempted should invoke resume checkpoint once");
+      } finally {
+        DaemonScheduler.OnPreemptRestoreCallback = null;
+        DaemonScheduler.OnAgentResumeRestoreCallback = null;
+        DaemonScheduler.ClearPreBatchUserContext();
+      }
+    });
+
+    // Scenario 62: PhysicalMouseSeq increments on physical mouse events and resets cleanly
+    RunScenario(62, "UserPreempt.PhysicalMouseSeq increments on physical mouse input and resets cleanly", delegate {
+      UserPreempt.ResetForTest();
+      DaemonScheduler.ResetForTest();
+      Assert(UserPreempt.PhysicalMouseSeq == 0, "PhysicalMouseSeq should start at 0");
+      long now = UserPreempt.NowMs();
+      UserPreempt.HandleMouseEvent(0x0200, 200, 300, 0, IntPtr.Zero, now);
+      Assert(UserPreempt.PhysicalMouseSeq == 1, "PhysicalMouseSeq should increment to 1 on physical mouse event");
+      UserPreempt.HandleMouseEvent(0x0200, 250, 350, 0, IntPtr.Zero, now + 50);
+      Assert(UserPreempt.PhysicalMouseSeq == 2, "PhysicalMouseSeq should increment to 2 on second physical mouse event");
+      // Synthetic injected event (LLMHF_INJECTED = 0x1) must NOT increment PhysicalMouseSeq
+      UserPreempt.HandleMouseEvent(0x0200, 900, 900, 0x1, IntPtr.Zero, now + 80);
+      Assert(UserPreempt.PhysicalMouseSeq == 2, "injected mouse event must not increment PhysicalMouseSeq");
+      UserPreempt.ResetForTest();
+      Assert(UserPreempt.PhysicalMouseSeq == 0, "ResetForTest should reset PhysicalMouseSeq to 0");
+    });
+
+    // Scenario 63: User Lock expires during non-input step before owner calls WaitIfPreempted
+    RunScenario(63, "User Lock expiring before owner enters WaitIfPreempted still resumes checkpoint and resets episode flag", delegate () {
+      UserPreempt.ResetForTest();
+      DaemonScheduler.ResetForTest();
+      UserPreempt.LockDurationMs = 80;
+      int restoreCalls = 0;
+      int resumeCalls = 0;
+      ManualResetEventSlim restoredEvt = new ManualResetEventSlim(false);
+      DaemonScheduler.OnPreemptRestoreCallback = delegate () { Interlocked.Increment(ref restoreCalls); restoredEvt.Set(); };
+      DaemonScheduler.OnAgentResumeRestoreCallback = delegate () { Interlocked.Increment(ref resumeCalls); };
+      try {
+        DaemonScheduler.SetPreBatchUserContext(new IntPtr(0x1234), 100, 100, true);
+        UserPreempt.TriggerPreempt("keyboard");
+        Assert(restoredEvt.Wait(1000), "first preempt restore should fire promptly");
+        Thread.Sleep(140); // lock expires BEFORE owner calls WaitIfPreempted (simulates read-only wait/ocr step)
+        Assert(!UserPreempt.IsPreempted(), "User Lock should have expired");
+        Assert(Volatile.Read(ref restoreCalls) == 1, "restore should have fired once during lock");
+        Assert(DaemonScheduler.HasPendingPreemptResume(), "pending preempt resume flag should be set");
+
+        bool waited = UserPreempt.WaitIfPreempted(500);
+        Assert(!waited, "owner should not need to wait since lock already expired");
+        Assert(Volatile.Read(ref resumeCalls) == 1, "owner entering WaitIfPreempted must still run resume checkpoint");
+        Assert(!DaemonScheduler.HasPendingPreemptResume(), "pending preempt resume flag must be cleared after resume");
+
+        // Verify a second preempt episode in the same batch triggers restore again (not stuck at 1)
+        restoredEvt.Reset();
+        UserPreempt.TriggerPreempt("mouse");
+        Assert(restoredEvt.Wait(1000), "second preempt episode restore should fire promptly");
+        Assert(Volatile.Read(ref restoreCalls) == 2, "second preempt episode in same batch must trigger restore again");
+      } finally {
+        DaemonScheduler.OnPreemptRestoreCallback = null;
+        DaemonScheduler.OnAgentResumeRestoreCallback = null;
+        DaemonScheduler.ClearPreBatchUserContext();
+      }
+    });
+
+    // Scenario 64: Delayed TryRestoreUserContextNow bails out if User Lock already expired
+    RunScenario(64, "Delayed TryRestoreUserContextNow bails out when User Lock already expired or aborted", delegate () {
+      UserPreempt.ResetForTest();
+      DaemonScheduler.ResetForTest();
+      int restoreCalls = 0;
+      DaemonScheduler.OnPreemptRestoreCallback = delegate () { Interlocked.Increment(ref restoreCalls); };
+      try {
+        DaemonScheduler.SetPreBatchUserContext(new IntPtr(0x1234), 100, 100, true);
+        Assert(!UserPreempt.IsPreempted(), "User Lock is not active");
+        bool ok = DaemonScheduler.TryRestoreUserContextNow();
+        Assert(!ok, "TryRestoreUserContextNow must return false when User Lock is not active");
+        Assert(Volatile.Read(ref restoreCalls) == 0, "restore callback must not fire after User Lock expired");
+      } finally {
+        DaemonScheduler.OnPreemptRestoreCallback = null;
+        DaemonScheduler.ClearPreBatchUserContext();
+      }
+    });
+
     Console.WriteLine(string.Format("\nSUMMARY: {0} passed, {1} failed (total {2})", _passed, _failed, _passed + _failed));
     return _failed == 0 ? 0 : 1;
   }

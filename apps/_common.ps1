@@ -2,7 +2,13 @@
 # Provides:
 #   - Test-CUAborted: checks state\abort_event.json for emergency user abort
 #   - Write-CUHeartbeat: atomic JSON heartbeat writer
-#   - Invoke-CUBatch: batch runner with immediate ABORTED_BY_USER detection and transient daemon-restart backoff retry
+#   - Enter-CUScriptSession / Renew-CUScriptSession / Exit-CUScriptSession:
+#       script-level atomic Display Lease locking with queue wait, auto-renew, and foreground handoff
+#       so multiple games can safely interleave/queue on the same monitor (or run in parallel across monitors)
+#   - Invoke-CUBatch: batch runner with -Display/-AgentId propagation, immediate ABORTED_BY_USER detection,
+#       and transient daemon-restart backoff retry
+
+$script:CU_LastLeaseRenew = [datetime]::MinValue
 
 function Test-CUAborted([string]$RepoRoot) {
   if (-not $RepoRoot) { return $false }
@@ -28,20 +34,132 @@ function Write-CUHeartbeat([string]$HeartbeatFile, [string]$ScriptName, [datetim
   } catch {}
 }
 
-function Invoke-CUBatch([string]$RunnerPath, [string[]]$Batch, [string]$RepoRoot = '', [int]$MaxRetries = 2, [string]$Display = '') {
+function Enter-CUScriptSession(
+  [string]$RunnerPath,
+  [string]$AgentId,
+  [string]$Display = 'primary',
+  [string]$WindowQuery = '',
+  [string]$RepoRoot = '',
+  [int]$TtlSec = 90,
+  [int]$MaxWaitSec = 1800,
+  [scriptblock]$OnWaiting = $null
+) {
+  if (-not $AgentId) { throw 'Enter-CUScriptSession requires non-empty AgentId' }
+  $deadline = (Get-Date).AddSeconds($MaxWaitSec)
+  $lastLog = [datetime]::MinValue
+  $qAgent = $AgentId -replace "'", "''"
+  $qDisp = $Display -replace "'", "''"
+  $leaseCmd = "__lease -Agent '$qAgent' -Display '$qDisp' -TtlSec $TtlSec"
+
+  while ($true) {
+    if ($RepoRoot -and (Test-CUAborted $RepoRoot)) {
+      throw 'ABORTED_BY_USER: emergency abort active while waiting for display lease'
+    }
+    try {
+      $out = & $RunnerPath -Batch $leaseCmd 2>&1
+      $text = ($out -join "`n")
+    } catch {
+      $text = "ERROR: $_"
+    }
+
+    if ($text -like '*ABORTED_BY_USER*' -or ($RepoRoot -and (Test-CUAborted $RepoRoot))) {
+      throw 'ABORTED_BY_USER: emergency abort triggered while acquiring display lease'
+    }
+    if ($text -match '(?m)^leased\s+display=' -and $text -notlike '*ERROR:*' -and $text -notlike '*DISPLAY_LEASE_CONFLICT*') {
+      $script:CU_LastLeaseRenew = Get-Date
+      if ($WindowQuery) {
+        $qWin = $WindowQuery -replace "'", "''"
+        try {
+          $actOut = ((& $RunnerPath -AgentId $AgentId -Display $Display -Batch "activate -Text '$qWin'" 2>&1) -join "`n")
+          if ($actOut -like '*ABORTED_BY_USER*' -or ($RepoRoot -and (Test-CUAborted $RepoRoot))) {
+            Exit-CUScriptSession $RunnerPath $AgentId $Display
+            throw 'ABORTED_BY_USER: emergency abort triggered during window handoff'
+          }
+        } catch {
+          if ($_.Exception.Message -like '*ABORTED_BY_USER*') {
+            Exit-CUScriptSession $RunnerPath $AgentId $Display
+            throw
+          }
+        }
+      }
+      return $true
+    }
+
+    if ((Get-Date) -ge $deadline) {
+      throw "DISPLAY_LEASE_WAIT_TIMEOUT: could not acquire display '$Display' lease within ${MaxWaitSec}s ($text)"
+    }
+    if ($OnWaiting) { try { & $OnWaiting $text } catch {} }
+    if (((Get-Date) - $lastLog).TotalSeconds -ge 15) {
+      $lastLog = Get-Date
+      Write-Host "  [lock] waiting for display '$Display' lease (another game/agent is active)..."
+    }
+    Start-Sleep -Milliseconds 1500
+  }
+}
+
+function Renew-CUScriptSession(
+  [string]$RunnerPath,
+  [string]$AgentId,
+  [string]$Display = 'primary',
+  [int]$TtlSec = 90,
+  [int]$MinIntervalSec = 20
+) {
+  if (-not $AgentId) { return }
+  if (((Get-Date) - $script:CU_LastLeaseRenew).TotalSeconds -lt $MinIntervalSec) { return }
+  $qAgent = $AgentId -replace "'", "''"
+  $qDisp = $Display -replace "'", "''"
+  try {
+    $out = & $RunnerPath -Batch "__lease -Agent '$qAgent' -Display '$qDisp' -TtlSec $TtlSec" 2>&1
+    $text = ($out -join "`n")
+  } catch {
+    $text = "ERROR: $_"
+  }
+  if ($text -like '*ABORTED_BY_USER*') {
+    throw 'ABORTED_BY_USER: emergency abort triggered during lease renewal'
+  }
+  if ($text -like '*DISPLAY_LEASE_CONFLICT*') {
+    throw "DISPLAY_LEASE_CONFLICT: lost display '$Display' lease during renewal ($text)"
+  }
+  if ($text -match '(?m)^leased\s+display=' -and $text -notlike '*ERROR:*') {
+    $script:CU_LastLeaseRenew = Get-Date
+  }
+}
+
+function Exit-CUScriptSession(
+  [string]$RunnerPath,
+  [string]$AgentId,
+  [string]$Display = 'primary'
+) {
+  if (-not $AgentId) { return }
+  $qAgent = $AgentId -replace "'", "''"
+  $qDisp = $Display -replace "'", "''"
+  try { $null = & $RunnerPath -Batch "__release -Agent '$qAgent' -Display '$qDisp'" 2>&1 } catch {}
+}
+
+function Invoke-CUBatch(
+  [string]$RunnerPath,
+  [string[]]$Batch,
+  [string]$RepoRoot = '',
+  [int]$MaxRetries = 2,
+  [string]$Display = '',
+  [string]$AgentId = ''
+) {
   if ($RepoRoot -and (Test-CUAborted $RepoRoot)) {
     throw 'ABORTED_BY_USER: emergency abort active (see state\abort_event.json)'
   }
+
+  $callArgs = New-Object Collections.Generic.List[string]
+  if ($AgentId) { $callArgs.Add('-AgentId'); $callArgs.Add($AgentId) }
+  if ($Display) { $callArgs.Add('-Display'); $callArgs.Add($Display) }
+  $callArgs.Add('-Batch')
+  foreach ($b in $Batch) { $callArgs.Add($b) }
+  $argArr = $callArgs.ToArray()
 
   $attempt = 0
   while ($true) {
     $attempt++
     try {
-      if ($Display) {
-        $out = & $RunnerPath -Display $Display -Batch @Batch 2>&1
-      } else {
-        $out = & $RunnerPath -Batch @Batch 2>&1
-      }
+      $out = & $RunnerPath @argArr 2>&1
       $text = ($out -join "`n")
     } catch {
       $text = "ERROR: $_"
@@ -51,11 +169,7 @@ function Invoke-CUBatch([string]$RunnerPath, [string[]]$Batch, [string]$RepoRoot
       throw 'ABORTED_BY_USER: emergency abort triggered by user'
     }
 
-    $transient = ($text -like '*DAEMON_BUSY_TIMEOUT*') -or
-                 ($text -like '*DAEMON_READ_TIMEOUT*') -or
-                 ($text -like '*pipe*broken*') -or
-                 ($text -like '*Pipe is broken*')
-
+    $transient = ($text -match '(?m)^ERROR:.*(DAEMON_BUSY_TIMEOUT|DAEMON_READ_TIMEOUT|pipe is broken|broken pipe|cannot connect|client request read timeout)')
     if ($transient -and $attempt -le $MaxRetries) {
       Start-Sleep -Seconds $attempt
       continue
