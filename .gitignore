@@ -28,3 +28,5 @@ local/
 
 # Python
 __pycache__/
+.venv/
+tools/.venv/

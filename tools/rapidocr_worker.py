@@ -41,7 +41,14 @@ def _init_engine(lang_tag: str):
                 rec_lang = val
                 break
 
-        engine = RapidOCR(params={"Rec.lang_type": rec_lang, "Global.use_cls": False})
+        engine = RapidOCR(params={
+            "Rec.lang_type": rec_lang,
+            "Global.use_cls": False,
+            "Global.log_level": "error",
+            "Det.limit_type": "max",
+            "Det.limit_side_len": 1280,
+            "EngineConfig.onnxruntime.intra_op_num_threads": 4,
+        })
         return ("rapidocr", engine)
     except Exception as e_new:
         # 2) Fallback to legacy `rapidocr_onnxruntime`
@@ -116,7 +123,7 @@ def main():
     )
 
     for raw in sys.stdin:
-        raw = raw.strip()
+        raw = raw.lstrip("\ufeff").strip()
         if not raw:
             continue
         try:
