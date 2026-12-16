@@ -82,7 +82,7 @@ function ConvertFrom-OcrOutput([string]$out) {
 
 # 一次截圖＋OCR，判斷：領獎窗已開 / 「F 領取獎勵」互動提示 / 寶箱標記
 #   寶箱標記（粉紅角菱形）一律用像素偵測找位置（apps\nte\marker_finder.ps1）：
-#   - 目標在畫面中央區：圖示上方有「Nm」距離字 → Marker（二值化 OCR 讀，見 marker_finder.ps1）
+#   - 目標在畫面中央區：圖示上方有「Nm」距離字 → Marker（優先 OneOCR 原圖辨識，fallback 二值化 OCR，見 marker_finder.ps1）
 #   - 目標偏離中央或在視野外：圖示沿橢圓貼邊、帶箭頭、沒有距離字 → Icon
 function Read-RewardState($scr) {
   $out = Invoke-CU @("screenshot -NoGrid", "ocr")
@@ -96,15 +96,13 @@ function Read-RewardState($scr) {
   $ic = $null; $dist = $null
   if ($png -and (Test-Path $png)) {
     $ic = Find-NteMarker $png
-    if ($ic) { $dist = Read-NteDistance $png $ic.X $ic.Y }   # 二值化 OCR，白字疊在亮背景上也讀得到
+    if ($ic) { $dist = Read-NteDistance $png $ic.X $ic.Y }   # 優先 OneOCR，不可用時 fallback 二值化 OCR
     if ($ic -and $null -eq $dist -and [math]::Abs($ic.X - 960) -lt 150) {
       # 除錯：圖示在中央卻讀不到距離 → 保留原圖供分析（screenshots\ 已在 .gitignore）
       Copy-Item $png ($png -replace 'shot_', 'navdbg_nte_') -ErrorAction SilentlyContinue
     }
     Remove-Item $png -ErrorAction SilentlyContinue   # 全解析度截圖每張 ~2MB，用完即刪
   }
-  # 沒看到圖示（多半已在寶箱旁、標記被隱藏）時，提示字可能較小 → 放大重讀一次
-  if (-not $ic) { $lines = ConvertFrom-OcrOutput (Invoke-CU @("ocr -Scale 2")) }
 
   foreach ($l in $lines) {
     $relX = $l.X - $scr.L; $relY = $l.Y - $scr.T
@@ -215,7 +213,7 @@ function Find-And-Open-Reward {
             $justWalked = $true
             continue
           }
-          # 在中央卻沒有距離字 → 多半在身後（距離字已用二值化 OCR，中央的前方目標一般讀得到）；連 2 次才轉半圈
+          # 在中央卻沒有距離字 → 多半在身後（距離字已由 OneOCR／二值化 OCR 辨識，中央前方目標一般讀得到）；連 2 次才轉半圈
           # 實測：鏡頭仰視時，前方寶箱落在畫面下緣外，圖示貼下緣中央並帶「▼」；鏡頭俯視時則貼上緣。
           # 俯仰歸位不一定可靠（同樣 -4000 有時正常、有時仰視）→ 先往圖示那側調俯仰 2 次，仍無距離字才判定在身後。
           $noTextAhead++
@@ -311,7 +309,7 @@ Assert-Healthy
 if ($StartWithRetry) { Invoke-Retry }
 
 # 戰鬥段尾的 OCR：左上任務欄 + 上方「挑戰成功」橫幅
-$script:CombatOcr = @("ocr -Rect '0,250,400,150' -Scale 2", "ocr -Rect '560,170,800,140'")
+$script:CombatOcr = @("ocr -Rect '0,250,400,150'", "ocr -Rect '560,170,800,140'")
 function Get-NteCombatState([string]$out) {
   $txt = (($out -split "`n" | Where-Object { $_ -match '^\s*"' }) -join ' ') -replace '\s', ''
   if ($txt -match '領取紀念品|領取獎勵|挑戰成功|紀念品') { return 'ended' }

@@ -89,7 +89,7 @@ function ConvertFrom-OcrOutput([string]$out) {
 
 # 一次截圖＋OCR，判斷：領獎窗已開 / 「F 領取獎勵」互動提示 / 寶箱標記
 #   標記圖示（白色圓環）一律用像素偵測找位置（marker_finder.ps1）：
-#   - 目標在視野內：圖示下方有「N米」距離字 → Marker（字很小，只在圖示下方小範圍用 -Scale 3 讀）
+#   - 目標在視野內：圖示下方有「N米」距離字 → Marker（優先 OneOCR 原圖辨識，fallback 二值化 OCR，見 marker_finder.ps1）
 #   - 目標在視野外：圖示沿橢圓貼邊、帶 < > 箭頭、沒有距離字 → Icon
 function Read-RewardState($scr) {
   $out = Invoke-CU @("screenshot -NoGrid", "ocr")
@@ -103,11 +103,9 @@ function Read-RewardState($scr) {
   $ic = $null; $dist = $null
   if ($png -and (Test-Path $png)) {
     $ic = Find-MarkerIcon $png
-    if ($ic) { $dist = Read-MarkerDistance $png $ic.X $ic.Y }   # 二值化 OCR，白字疊在亮背景上也讀得到
+    if ($ic) { $dist = Read-MarkerDistance $png $ic.X $ic.Y }   # 優先 OneOCR，不可用時 fallback 二值化 OCR
     Remove-Item $png -ErrorAction SilentlyContinue   # 全解析度截圖每張 ~2MB，用完即刪
   }
-  # 沒看到圖示（多半已在回音之鑰旁、標記被隱藏）時，提示字可能較小 → 放大重讀一次
-  if (-not $ic) { $lines = ConvertFrom-OcrOutput (Invoke-CU @("ocr -Scale 2")) }
 
   foreach ($l in $lines) {
     $relX = $l.X - $scr.L; $relY = $l.Y - $scr.T
@@ -218,7 +216,7 @@ function Find-And-Open-Reward {
             Reset-Pitch
             continue
           }
-          # 在中央卻沒有距離字 → 多半在身後（距離字已用二值化 OCR，中央的前方目標一般讀得到）；連 2 次才轉半圈
+          # 在中央卻沒有距離字 → 多半在身後（距離字已由 OneOCR／二值化 OCR 辨識，中央前方目標一般讀得到）；連 2 次才轉半圈
           $noTextAhead++
           if ($noTextAhead -ge 2) {
             $noTextAhead = 0
@@ -395,7 +393,7 @@ function Invoke-Combat {
       $ms += $w + 110
     }
     $cmds += "key -Keys 'e'"
-    $cmds += "ocr -Rect '0,240,420,160' -Scale 2"
+    $cmds += "ocr -Rect '0,240,420,160'"
 
     $st = Get-CombatState (Invoke-CU $cmds)
     # 讀不到任務欄（大招／技能演出隱藏 HUD、閃光、轉場）≠ 戰鬥結束：只等明確的結束證據。
@@ -403,7 +401,7 @@ function Invoke-Combat {
     # 讀不到時只快速重讀 2 次（各 ~0.4 s，HUD 常在演出後很快回來）；仍讀不到或剛清完（N/N）
     # 都不久等（舊版每次等 ~1 s 重讀多次，會停手好幾秒），直接打下一段，段尾再讀一次。
     for ($q = 0; $q -lt 2 -and $st.State -eq 'unknown'; $q++) {
-      $st = Get-CombatState (Invoke-CU @("wait -Ms 300", "ocr -Rect '0,240,420,160' -Scale 2"))
+      $st = Get-CombatState (Invoke-CU @("wait -Ms 300", "ocr -Rect '0,240,420,160'"))
     }
     if ($st.State -eq 'cleared') { $clearedHits++ } elseif ($st.State -ne 'unknown') { $clearedHits = 0 }
     Write-Host "  Chunk $chunk | tracker=$($st.State) '$($st.Text)'"
@@ -532,8 +530,8 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
 
   $rem = Get-Remaining $claimOut
   if ($rem -lt 0) {
-    # 讀不到剩餘體力 = 無法確認是否領到／是否在結算頁 → 放大再讀一次，仍不行就停，不盲目按再次挑戰
-    $again = Invoke-CU @("wait -Ms 1000", "ocr -Rect '1050,950,350,80' -Scale 3")
+    # 讀不到剩餘體力 = 無法確認是否領到／是否在結算頁 → 等一下再讀一次，仍不行就停，不盲目按再次挑戰
+    $again = Invoke-CU @("wait -Ms 1000", "ocr -Rect '1050,950,350,80'")
     $rem = Get-Remaining $again
     if ($rem -lt 0 -and ($claimOut + $again) -match '剩\s*餘' -and (Test-RedRemaining)) {
       # 結算頁已出現、數字是紅色（= 不足以再打一輪；實測紅色「0」OCR 完全讀不到）→ 視為 0

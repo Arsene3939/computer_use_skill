@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.IO;
 using System.Text;
 using System.Threading;
 using System.Windows.Automation;
@@ -366,4 +367,377 @@ public static class Img {
     return Math.Max(Math.Abs(ra - rb), Math.Max(Math.Abs(ga - gb), Math.Abs(ba - bb)));
   }
 }
+
+public class OcrWord {
+  public string Text;
+  public int L, T, R, B;
+}
+
+public class OcrLine {
+  public string Text;
+  public int L, T, R, B;
+  public List<OcrWord> Words;
+  public OcrLine() { Words = new List<OcrWord>(); }
+}
+
+// Local Windows 11 OneOCR (oneocr.dll + oneocr.onemodel, same neural engine as Snipping Tool Win+Shift+T).
+// Auto-discovers <root>\ocr\oneocr, <root>\bin\oneocr, %USERPROFILE%\.config\oneocr, and ScreenSketch Appx.
+public static class OneOcr {
+  private const string ModelKey = "kj)TGtrK>f]b[Piow.gU+nC@s\"\"\"\"\"\"4";
+  private static readonly object _lock = new object();
+  private static bool _attempted;
+  private static bool _ready;
+  private static string _lastError = "";
+  private static string _modelDir = "";
+
+  private static IntPtr _dllHandle = IntPtr.Zero;
+  private static long _initOpt;
+  private static long _pipeline;
+  private static long _procOpt;
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct OcrImage {
+    public int Type;      // 3 = BGRA
+    public int Width;
+    public int Height;
+    public int Reserved;
+    public long StepSize;
+    public IntPtr DataPtr;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct BoundingBox {
+    public float x1, y1, x2, y2, x3, y3, x4, y4;
+  }
+
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnCreateInitOpts(out long opt);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnSetDelayLoad(long opt, byte flag);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnCreatePipeline(IntPtr modelPath, IntPtr key, long initOpt, out long pipeline);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnCreateProcOpts(out long opt);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnSetMaxLines(long opt, long maxLines);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnRunPipeline(long pipeline, ref OcrImage img, long procOpt, out long result);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnGetLineCount(long result, out long count);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnGetLine(long result, long index, out long line);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnGetLineContent(long line, out IntPtr contentPtr);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnGetLineBBox(long line, out IntPtr bboxPtr);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnGetWordCount(long line, out long count);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnGetWord(long line, long index, out long word);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnGetWordContent(long word, out IntPtr contentPtr);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long FnGetWordBBox(long word, out IntPtr bboxPtr);
+  [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void FnRelease(long handle);
+
+  private static FnRunPipeline _fnRun;
+  private static FnGetLineCount _fnLineCount;
+  private static FnGetLine _fnLine;
+  private static FnGetLineContent _fnLineContent;
+  private static FnGetLineBBox _fnLineBBox;
+  private static FnGetWordCount _fnWordCount;
+  private static FnGetWord _fnWord;
+  private static FnGetWordContent _fnWordContent;
+  private static FnGetWordBBox _fnWordBBox;
+  private static FnRelease _fnReleaseResult;
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern IntPtr LoadLibraryEx(string lpFileName, IntPtr hFile, uint dwFlags);
+  [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+  private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool FreeLibrary(IntPtr hModule);
+
+  public static bool IsReady { get { return _ready; } }
+  public static string LastError { get { return _lastError; } }
+  public static string ModelDir { get { return _modelDir; } }
+
+  private static T GetFn<T>(IntPtr dll, string name) where T : class {
+    IntPtr p = GetProcAddress(dll, name);
+    if (p == IntPtr.Zero) return null;
+    return Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
+  }
+
+  private static string ReadUtf8(IntPtr ptr) {
+    if (ptr == IntPtr.Zero) return "";
+    int len = 0;
+    while (Marshal.ReadByte(ptr, len) != 0) len++;
+    if (len == 0) return "";
+    byte[] buf = new byte[len];
+    Marshal.Copy(ptr, buf, 0, len);
+    return Encoding.UTF8.GetString(buf);
+  }
+
+  private static void BBoxToRect(IntPtr bboxPtr, int padX, int padY, int maxW, int maxH, out int l, out int t, out int r, out int b) {
+    l = t = r = b = 0;
+    if (bboxPtr == IntPtr.Zero) return;
+    var bb = (BoundingBox)Marshal.PtrToStructure(bboxPtr, typeof(BoundingBox));
+    float minX = Math.Min(Math.Min(bb.x1, bb.x2), Math.Min(bb.x3, bb.x4)) - padX;
+    float maxX = Math.Max(Math.Max(bb.x1, bb.x2), Math.Max(bb.x3, bb.x4)) - padX;
+    float minY = Math.Min(Math.Min(bb.y1, bb.y2), Math.Min(bb.y3, bb.y4)) - padY;
+    float maxY = Math.Max(Math.Max(bb.y1, bb.y2), Math.Max(bb.y3, bb.y4)) - padY;
+    l = Math.Max(0, Math.Min(maxW, (int)Math.Round(minX)));
+    t = Math.Max(0, Math.Min(maxH, (int)Math.Round(minY)));
+    r = Math.Max(l, Math.Min(maxW, (int)Math.Round(maxX)));
+    b = Math.Max(t, Math.Min(maxH, (int)Math.Round(maxY)));
+  }
+
+  private static List<string> FindOneOcrDirs(string rootDir) {
+    var raw = new List<string>();
+    string envDir = Environment.GetEnvironmentVariable("ONEOCR_DIR");
+    if (!string.IsNullOrEmpty(envDir)) raw.Add(envDir);
+    if (!string.IsNullOrEmpty(rootDir)) {
+      raw.Add(Path.Combine(rootDir, "ocr", "oneocr"));
+      raw.Add(Path.Combine(rootDir, "bin", "oneocr"));
+      raw.Add(rootDir);
+    }
+    string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    if (!string.IsNullOrEmpty(home)) raw.Add(Path.Combine(home, ".config", "oneocr"));
+
+    var found = new List<string>();
+    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    foreach (var dir in raw) {
+      try {
+        if (!string.IsNullOrEmpty(dir) && seen.Add(dir) &&
+            File.Exists(Path.Combine(dir, "oneocr.dll")) && File.Exists(Path.Combine(dir, "oneocr.onemodel")))
+          found.Add(dir);
+      } catch { }
+    }
+
+    // Windows 11 Snipping Tool Appx via Registry (avoids needing full WindowsApps listing permissions)
+    try {
+      const string sub = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+      using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(sub)) {
+        if (k != null) {
+          foreach (var name in k.GetSubKeyNames()) {
+            if (name.IndexOf("Microsoft.ScreenSketch", StringComparison.OrdinalIgnoreCase) < 0) continue;
+            using (var pk = k.OpenSubKey(name)) {
+              string root = pk != null ? (pk.GetValue("PackageRootFolder") as string) : null;
+              if (string.IsNullOrEmpty(root)) continue;
+              string[] subs = new string[] { Path.Combine(root, "SnippingTool"), root };
+              foreach (var d in subs) {
+                if (seen.Add(d) && File.Exists(Path.Combine(d, "oneocr.dll")) && File.Exists(Path.Combine(d, "oneocr.onemodel")))
+                  found.Add(d);
+              }
+            }
+          }
+        }
+      }
+    } catch { }
+    return found;
+  }
+
+  private static string StageIfWindowsApps(string dir) {
+    if (string.IsNullOrEmpty(dir) || dir.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) < 0)
+      return dir;
+    try {
+      string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+      if (string.IsNullOrEmpty(home)) return dir;
+      string cacheDir = Path.Combine(home, ".config", "oneocr");
+      Directory.CreateDirectory(cacheDir);
+      string[] files = new string[] { "oneocr.dll", "oneocr.onemodel", "onnxruntime.dll" };
+      foreach (string f in files) {
+        string src = Path.Combine(dir, f);
+        string dst = Path.Combine(cacheDir, f);
+        if (!File.Exists(src)) continue;
+        bool needCopy = !File.Exists(dst) || (new FileInfo(src).Length != new FileInfo(dst).Length);
+        if (needCopy) File.Copy(src, dst, true);
+      }
+      if (File.Exists(Path.Combine(cacheDir, "oneocr.dll")) && File.Exists(Path.Combine(cacheDir, "oneocr.onemodel")))
+        return cacheDir;
+    } catch { }
+    return dir;
+  }
+
+  private static void CleanupFailedInit(IntPtr dll, long initOpt, long pipeline, long procOpt,
+      FnRelease fnRelInit, FnRelease fnRelPipe, FnRelease fnRelProc) {
+    try { if (procOpt != 0 && fnRelProc != null) fnRelProc(procOpt); } catch { }
+    try { if (pipeline != 0 && fnRelPipe != null) fnRelPipe(pipeline); } catch { }
+    try { if (initOpt != 0 && fnRelInit != null) fnRelInit(initOpt); } catch { }
+    try { if (dll != IntPtr.Zero) FreeLibrary(dll); } catch { }
+  }
+
+  public static bool Init(string rootDir) {
+    lock (_lock) {
+      if (_attempted) return _ready;
+      _attempted = true;
+      var dirs = FindOneOcrDirs(rootDir);
+      if (dirs.Count == 0) {
+        _lastError = "oneocr.dll / oneocr.onemodel not found (checked ocr/oneocr, ~/.config/oneocr, ScreenSketch)";
+        return false;
+      }
+
+      var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      var errors = new List<string>();
+      foreach (string rawDir in dirs) {
+        string dir = StageIfWindowsApps(rawDir);
+        if (!tried.Add(dir)) continue;
+
+        string dllPath = Path.Combine(dir, "oneocr.dll");
+        string modelPath = Path.Combine(dir, "oneocr.onemodel");
+
+        // LOAD_WITH_ALTERED_SEARCH_PATH (0x8) resolves onnxruntime.dll in the same directory
+        IntPtr dll = LoadLibraryEx(dllPath, IntPtr.Zero, 0x00000008);
+        if (dll == IntPtr.Zero) {
+          errors.Add("LoadLibraryEx failed for " + dllPath + " (err=" + Marshal.GetLastWin32Error() + ")");
+          continue;
+        }
+
+        var fnCreateInit = GetFn<FnCreateInitOpts>(dll, "CreateOcrInitOptions");
+        var fnDelay = GetFn<FnSetDelayLoad>(dll, "OcrInitOptionsSetUseModelDelayLoad");
+        var fnCreatePipe = GetFn<FnCreatePipeline>(dll, "CreateOcrPipeline");
+        var fnCreateProc = GetFn<FnCreateProcOpts>(dll, "CreateOcrProcessOptions");
+        var fnMaxLines = GetFn<FnSetMaxLines>(dll, "OcrProcessOptionsSetMaxRecognitionLineCount");
+        var fnRun = GetFn<FnRunPipeline>(dll, "RunOcrPipeline");
+        var fnLineCount = GetFn<FnGetLineCount>(dll, "GetOcrLineCount");
+        var fnLine = GetFn<FnGetLine>(dll, "GetOcrLine");
+        var fnLineContent = GetFn<FnGetLineContent>(dll, "GetOcrLineContent");
+        var fnLineBBox = GetFn<FnGetLineBBox>(dll, "GetOcrLineBoundingBox");
+        var fnWordCount = GetFn<FnGetWordCount>(dll, "GetOcrLineWordCount");
+        var fnWord = GetFn<FnGetWord>(dll, "GetOcrWord");
+        var fnWordContent = GetFn<FnGetWordContent>(dll, "GetOcrWordContent");
+        var fnWordBBox = GetFn<FnGetWordBBox>(dll, "GetOcrWordBoundingBox");
+        var fnRelResult = GetFn<FnRelease>(dll, "ReleaseOcrResult");
+        var fnRelInit = GetFn<FnRelease>(dll, "ReleaseOcrInitOptions");
+        var fnRelPipe = GetFn<FnRelease>(dll, "ReleaseOcrPipeline");
+        var fnRelProc = GetFn<FnRelease>(dll, "ReleaseOcrProcessOptions");
+
+        if (fnCreateInit == null || fnCreatePipe == null || fnCreateProc == null || fnRun == null ||
+            fnLineCount == null || fnLine == null || fnLineContent == null) {
+          errors.Add(dllPath + ": missing required exports");
+          CleanupFailedInit(dll, 0, 0, 0, fnRelInit, fnRelPipe, fnRelProc);
+          continue;
+        }
+
+        long initOpt = 0;
+        long pipeline = 0;
+        long procOpt = 0;
+
+        if (fnCreateInit(out initOpt) != 0) {
+          errors.Add(dllPath + ": CreateOcrInitOptions failed");
+          CleanupFailedInit(dll, initOpt, pipeline, procOpt, fnRelInit, fnRelPipe, fnRelProc);
+          continue;
+        }
+        if (fnDelay != null) fnDelay(initOpt, 0);
+
+        byte[] mpBytes = Encoding.UTF8.GetBytes(modelPath + "\0");
+        byte[] mkBytes = Encoding.UTF8.GetBytes(ModelKey + "\0");
+        IntPtr mpPtr = Marshal.AllocHGlobal(mpBytes.Length);
+        IntPtr mkPtr = Marshal.AllocHGlobal(mkBytes.Length);
+        long rc;
+        try {
+          Marshal.Copy(mpBytes, 0, mpPtr, mpBytes.Length);
+          Marshal.Copy(mkBytes, 0, mkPtr, mkBytes.Length);
+          rc = fnCreatePipe(mpPtr, mkPtr, initOpt, out pipeline);
+        } finally {
+          Marshal.FreeHGlobal(mpPtr);
+          Marshal.FreeHGlobal(mkPtr);
+        }
+        if (rc != 0 || pipeline == 0) {
+          errors.Add(dllPath + ": CreateOcrPipeline failed (rc=" + rc + ")");
+          CleanupFailedInit(dll, initOpt, pipeline, procOpt, fnRelInit, fnRelPipe, fnRelProc);
+          continue;
+        }
+
+        if (fnCreateProc(out procOpt) != 0) {
+          errors.Add(dllPath + ": CreateOcrProcessOptions failed");
+          CleanupFailedInit(dll, initOpt, pipeline, procOpt, fnRelInit, fnRelPipe, fnRelProc);
+          continue;
+        }
+        if (fnMaxLines != null) fnMaxLines(procOpt, 1000);
+
+        _dllHandle = dll;
+        _initOpt = initOpt;
+        _pipeline = pipeline;
+        _procOpt = procOpt;
+        _fnRun = fnRun;
+        _fnLineCount = fnLineCount;
+        _fnLine = fnLine;
+        _fnLineContent = fnLineContent;
+        _fnLineBBox = fnLineBBox;
+        _fnWordCount = fnWordCount;
+        _fnWord = fnWord;
+        _fnWordContent = fnWordContent;
+        _fnWordBBox = fnWordBBox;
+        _fnReleaseResult = fnRelResult;
+        _modelDir = dir;
+        _ready = true;
+        _lastError = "";
+        return true;
+      }
+
+      _lastError = string.Join("; ", errors.ToArray());
+      return false;
+    }
+  }
+
+  // Runs OneOCR on a Bitmap (auto-pads images smaller than 56x56 and subtracts padding from returned coords).
+  public static List<OcrLine> Recognize(System.Drawing.Bitmap bmp) {
+    var list = new List<OcrLine>();
+    if (!_ready || bmp == null || bmp.Width < 2 || bmp.Height < 2) return list;
+
+    int padX = bmp.Width < 56 ? (56 - bmp.Width + 1) / 2 + 4 : 0;
+    int padY = bmp.Height < 56 ? (56 - bmp.Height + 1) / 2 + 4 : 0;
+    int outW = bmp.Width + padX * 2;
+    int outH = bmp.Height + padY * 2;
+
+    using (var work = new System.Drawing.Bitmap(outW, outH, System.Drawing.Imaging.PixelFormat.Format32bppArgb)) {
+      using (var g = System.Drawing.Graphics.FromImage(work)) {
+        if (padX > 0 || padY > 0) g.Clear(bmp.GetPixel(0, 0));
+        g.DrawImage(bmp, padX, padY, bmp.Width, bmp.Height);
+      }
+      var bd = work.LockBits(new System.Drawing.Rectangle(0, 0, outW, outH),
+        System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+      long res = 0;
+      try {
+        var img = new OcrImage { Type = 3, Width = outW, Height = outH, Reserved = 0, StepSize = bd.Stride, DataPtr = bd.Scan0 };
+        lock (_lock) {
+          long rc = _fnRun(_pipeline, ref img, _procOpt, out res);
+          if (rc != 0 || res == 0) return list;
+          try {
+            long lc;
+            if (_fnLineCount(res, out lc) != 0 || lc <= 0) return list;
+            for (long i = 0; i < lc; i++) {
+              long lh;
+              if (_fnLine(res, i, out lh) != 0 || lh == 0) continue;
+              IntPtr lPtr;
+              if (_fnLineContent(lh, out lPtr) != 0) continue;
+              string lTxt = ReadUtf8(lPtr);
+              if (string.IsNullOrWhiteSpace(lTxt)) continue;
+
+              var line = new OcrLine { Text = lTxt.Trim() };
+              IntPtr lbPtr;
+              if (_fnLineBBox != null && _fnLineBBox(lh, out lbPtr) == 0 && lbPtr != IntPtr.Zero)
+                BBoxToRect(lbPtr, padX, padY, bmp.Width, bmp.Height, out line.L, out line.T, out line.R, out line.B);
+
+              long wc;
+              if (_fnWordCount != null && _fnWord != null && _fnWordContent != null && _fnWordBBox != null &&
+                  _fnWordCount(lh, out wc) == 0 && wc > 0) {
+                for (long w = 0; w < wc; w++) {
+                  long wh;
+                  if (_fnWord(lh, w, out wh) != 0 || wh == 0) continue;
+                  IntPtr wPtr, wbPtr;
+                  if (_fnWordContent(wh, out wPtr) != 0) continue;
+                  string wTxt = ReadUtf8(wPtr);
+                  if (string.IsNullOrWhiteSpace(wTxt)) continue;
+                  var wd = new OcrWord { Text = wTxt.Trim() };
+                  if (_fnWordBBox(wh, out wbPtr) == 0 && wbPtr != IntPtr.Zero)
+                    BBoxToRect(wbPtr, padX, padY, bmp.Width, bmp.Height, out wd.L, out wd.T, out wd.R, out wd.B);
+                  else { wd.L = line.L; wd.T = line.T; wd.R = line.R; wd.B = line.B; }
+                  line.Words.Add(wd);
+                }
+              }
+              if (line.Words.Count == 0)
+                line.Words.Add(new OcrWord { Text = line.Text, L = line.L, T = line.T, R = line.R, B = line.B });
+
+              list.Add(line);
+            }
+          } finally {
+            if (_fnReleaseResult != null) _fnReleaseResult(res);
+          }
+        }
+      } finally {
+        work.UnlockBits(bd);
+      }
+    }
+    return list;
+  }
+}
+
 }

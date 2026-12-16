@@ -102,18 +102,64 @@ function Wait-NteWinRT($op, [type]$t) {
   $task = $script:NteAsTask.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(-1) | Out-Null; return $task.Result
 }
 
+function Try-NteOneOcr {
+  if ($script:NteOneOcrChecked) { return $script:NteOneOcrReady }
+  $script:NteOneOcrChecked = $true
+  $script:NteOneOcrReady = $false
+  try {
+    $rootDir = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    if (-not ('CU.OneOcr' -as [type])) {
+      $dll = Join-Path $rootDir 'bin\cu_native.dll'
+      if (Test-Path $dll) { Add-Type -Path $dll }
+    }
+    if (('CU.OneOcr' -as [type]) -and [CU.OneOcr]::Init($rootDir)) {
+      $script:NteOneOcrReady = $true
+    } elseif ('CU.OneOcr' -as [type]) {
+      [Console]::Error.WriteLine("[OCR FALLBACK] NTE marker_finder: OneOCR unavailable ($([CU.OneOcr]::LastError)); using Windows.Media.Ocr")
+    }
+  } catch { }
+  return $script:NteOneOcrReady
+}
+
 function Read-NteDistance([string]$png, [int]$ix, [int]$iy) {
-  Initialize-NteOcr
-  if (-not $script:NteOcr) { return $null }
   Add-Type -AssemblyName System.Drawing
   $src = [Drawing.Bitmap]::FromFile($png)
   $imgs = @()
   try {
+    if (Try-NteOneOcr) {
+      try {
+        $k = $src.Height / 1080.0
+        $w = [int](70 * $k); $h = [int](30 * $k)
+        $x0 = [math]::Max(0, $ix - [int]($w / 2)); $y0 = [math]::Max(0, $iy - [int](50 * $k))
+        $w = [math]::Min($w, $src.Width - $x0); $h = [math]::Min($h, $src.Height - $y0)
+        if ($w -lt 4 -or $h -lt 4) { return $null }
+        $rect = New-Object Drawing.Rectangle $x0, $y0, $w, $h
+        $crop = $src.Clone($rect, $src.PixelFormat)
+        try {
+          $lines = [CU.OneOcr]::Recognize($crop)
+          $txt = (($lines | ForEach-Object { $_.Text }) -join ' ') -replace '\s', ''
+          $script:NteLastText = "[oneocr:$txt]"
+          if ($txt -match '^([0-9TlI|!Oo]{1,3})') {
+            $digits = $Matches[1] -replace '[TlI|!]', '1' -replace '[Oo]', '0'
+            if ($digits -match '^\d{1,2}$') {
+              $v = [int]$digits
+              if ($v -ge 1 -and $v -le 60) { return [double]$v }
+            }
+          }
+          # OneOCR ran cleanly on the raw crop and found no valid distance text -> do NOT waste
+          # 10 legacy binarized Windows.Media.Ocr passes (offline test on 30 navdbg frames: 0/24 recovery).
+          return $null
+        } finally { $crop.Dispose() }
+      } catch { }
+    }
+    Initialize-NteOcr
+    if (-not $script:NteOcr) { return $null }
     $k = $src.Height / 1080.0
     # 字寬最多約 35 px（「23m」）；裁太寬會吃進角色衣服的白色蕾絲等雜訊導致讀不到 → 寬 70
     $w = [int](70 * $k); $h = [int](30 * $k)
     $x0 = [math]::Max(0, $ix - [int]($w / 2)); $y0 = [math]::Max(0, $iy - [int](50 * $k))
     $w = [math]::Min($w, $src.Width - $x0); $h = [math]::Min($h, $src.Height - $y0)
+    if ($w -lt 4 -or $h -lt 4) { return $null }
     # 字很細（「1」只剩 1 px、頂端一撇像 T），角色銀白頭髮亮度 170~205 與字接近 → 單一前處理都不穩。
     # 實測 6 張已知距離的圖：沒有任何單一方法全對，但多種方法「投票」時正解總是最多票 →
     # 硬門檻 205/215（水平加粗 1 格）、205（加粗 2 格）、柔和灰階 190/170（雙三次放大），各 3、4 倍，共 10 份
