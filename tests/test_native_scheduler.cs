@@ -833,6 +833,66 @@ public class NativeSchedulerTestSuite {
       Assert(Volatile.Read(ref restoreCalls) == 0, "must not restore when no agent batch is active");
     });
 
+    // Scenario 61: WaitIfPreempted auto-resume runs RefreshPreBatchUserContextOnResume ONLY on owner thread
+    RunScenario(61, "WaitIfPreempted auto-resume invokes resume checkpoint ONLY on batch owner thread", delegate {
+      UserPreempt.ResetForTest();
+      DaemonScheduler.ResetForTest();
+      UserPreempt.LockDurationMs = 120;
+      int restoreCalls = 0;
+      int resumeCalls = 0;
+      DaemonScheduler.OnPreemptRestoreCallback = delegate { Interlocked.Increment(ref restoreCalls); };
+      DaemonScheduler.OnAgentResumeRestoreCallback = delegate { Interlocked.Increment(ref resumeCalls); };
+      try {
+        DaemonScheduler.SetPreBatchUserContext(new IntPtr(0x1234), 100, 100, true);
+        Assert(DaemonScheduler.IsPreBatchOwnerThread(), "current thread should be pre-batch owner");
+
+        UserPreempt.TriggerPreempt("keyboard");
+        Thread.Sleep(50);
+        Assert(Volatile.Read(ref restoreCalls) == 1, "preempt should trigger restore callback once");
+
+        // A second non-owner thread waits through User Lock expiry and must NOT consume the owner's resume checkpoint.
+        bool nonOwnerSawOwner = true;
+        bool nonOwnerWaited = false;
+        Thread other = new Thread(delegate () {
+          nonOwnerSawOwner = DaemonScheduler.IsPreBatchOwnerThread();
+          nonOwnerWaited = UserPreempt.WaitIfPreempted(1000);
+        });
+        other.Start();
+        other.Join(2000);
+        Assert(!nonOwnerSawOwner, "other thread must not be reported as pre-batch owner");
+        Assert(nonOwnerWaited, "other thread should have waited during User Lock");
+        Assert(Volatile.Read(ref resumeCalls) == 0, "non-owner thread waking from WaitIfPreempted must NOT consume owner resume checkpoint");
+
+        // Trigger a brief second lock and let the owner thread wake from WaitIfPreempted -> must invoke resume callback.
+        UserPreempt.LockDurationMs = 80;
+        UserPreempt.TriggerPreempt("keyboard");
+        bool ownerWaited = UserPreempt.WaitIfPreempted(1000);
+        Assert(ownerWaited, "owner thread should wait during User Lock");
+        Assert(Volatile.Read(ref resumeCalls) == 1, "owner thread waking from WaitIfPreempted should invoke resume checkpoint once");
+      } finally {
+        DaemonScheduler.OnPreemptRestoreCallback = null;
+        DaemonScheduler.OnAgentResumeRestoreCallback = null;
+        DaemonScheduler.ClearPreBatchUserContext();
+      }
+    });
+
+    // Scenario 62: PhysicalMouseSeq increments on physical mouse events and resets cleanly
+    RunScenario(62, "UserPreempt.PhysicalMouseSeq increments on physical mouse input and resets cleanly", delegate {
+      UserPreempt.ResetForTest();
+      DaemonScheduler.ResetForTest();
+      Assert(UserPreempt.PhysicalMouseSeq == 0, "PhysicalMouseSeq should start at 0");
+      long now = Environment.TickCount;
+      UserPreempt.HandleMouseEvent(0x0200, 200, 300, 0, IntPtr.Zero, now);
+      Assert(UserPreempt.PhysicalMouseSeq == 1, "PhysicalMouseSeq should increment to 1 on physical mouse event");
+      UserPreempt.HandleMouseEvent(0x0200, 250, 350, 0, IntPtr.Zero, now + 50);
+      Assert(UserPreempt.PhysicalMouseSeq == 2, "PhysicalMouseSeq should increment to 2 on second physical mouse event");
+      // Synthetic injected event (LLMHF_INJECTED = 0x1) must NOT increment PhysicalMouseSeq
+      UserPreempt.HandleMouseEvent(0x0200, 900, 900, 0x1, IntPtr.Zero, now + 80);
+      Assert(UserPreempt.PhysicalMouseSeq == 2, "injected mouse event must not increment PhysicalMouseSeq");
+      UserPreempt.ResetForTest();
+      Assert(UserPreempt.PhysicalMouseSeq == 0, "ResetForTest should reset PhysicalMouseSeq to 0");
+    });
+
     Console.WriteLine(string.Format("\nSUMMARY: {0} passed, {1} failed (total {2})", _passed, _failed, _passed + _failed));
     return _failed == 0 ? 0 : 1;
   }

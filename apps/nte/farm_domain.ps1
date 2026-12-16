@@ -16,7 +16,7 @@
   # 目標螢幕：primary（預設）或 1 / secondary 等（與 computer_use.ps1 -Display 相同）
   [string]$Display = 'primary',
   # 同螢幕多遊戲排隊用 AgentId（自動申請並續約 Display Lease，避免與其他遊戲腳本互搶前景）
-  [string]$AgentId = 'nte_farm'
+  [string]$AgentId = ''
 )
 
 # 異象界域多輪自動刷：戰鬥 → 依畫面寶箱標記（粉紅角菱形＋Nm）自動找寶箱 → 領紀念品 → 再次挑戰。
@@ -40,15 +40,22 @@ function Write-Heartbeat([string]$step, [string]$status = 'running', [string]$de
 }
 Write-Heartbeat 'startup' 'running'
 
+if (-not $AgentId) { $AgentId = 'nte_farm_' + $PID }
 $script:LeaseHeld = $false
 
 function Invoke-CU([string[]]$Batch) {
   # 直接在本程序呼叫 client（每次 ~50 ms），並支援 daemon 重啟退避重試、Display Lease 續約與緊急中止偵測
-  if ($script:LeaseHeld) { Renew-CUScriptSession $runner $AgentId $Display 90 20 }
   try {
+    if ($script:LeaseHeld) {
+    try { Renew-CUScriptSession $runner $AgentId $Display 90 20 } catch {
+      if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
+      if ($_.Exception.Message -like '*DISPLAY_LEASE_CONFLICT*') { $script:LeaseHeld = $false; Exit-Script 5 'DISPLAY_LEASE_LOST' }
+    }
+  }
     return (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $Display $AgentId)
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
+    if ($_.Exception.Message -like '*DISPLAY_LEASE_CONFLICT*') { $script:LeaseHeld = $false; Exit-Script 5 'DISPLAY_LEASE_LOST' }
     return "ERROR: $($_.Exception.Message)"
   }
 }
@@ -351,7 +358,8 @@ function Invoke-Retry {
 Assert-Healthy
 try {
   Write-Heartbeat 'acquire_lease' 'waiting' "display=$Display agent=$AgentId"
-  $null = Enter-CUScriptSession $runner $AgentId $Display 'NTE' $script:RepoRoot 90 1800 {
+  $leaseWaitSec = [math]::Max(60, $MaxTotalMinutes * 60)
+  $null = Enter-CUScriptSession $runner $AgentId $Display 'NTE' $script:RepoRoot 90 $leaseWaitSec {
     Write-Heartbeat 'acquire_lease' 'waiting' "display=$Display waiting_for_other_game"
   }
   $script:LeaseHeld = $true
@@ -359,6 +367,7 @@ try {
   if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
   Exit-Script 5 $_.Exception.Message
 }
+try {
 if ($StartWithRetry) { Invoke-Retry }
 
 # 戰鬥段尾的 OCR：左上任務欄 + 上方「挑戰成功」橫幅
@@ -465,3 +474,9 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
   }
 }
 Exit-Script 0 "DONE (MaxRounds $MaxRounds reached)"
+} finally {
+  if ($script:LeaseHeld) {
+    $script:LeaseHeld = $false
+    Exit-CUScriptSession $runner $AgentId $Display
+  }
+}

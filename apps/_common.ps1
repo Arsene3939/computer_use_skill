@@ -1,4 +1,4 @@
-﻿# Shared helpers for apps/* automation scripts (PowerShell 5.1 compatible).
+﻿# Shared helper library for game automation scripts under apps/.
 # Provides:
 #   - Test-CUAborted: checks state\abort_event.json for emergency user abort
 #   - Write-CUHeartbeat: atomic JSON heartbeat writer
@@ -13,34 +13,23 @@ $script:CU_LastLeaseRenew = [datetime]::MinValue
 function Test-CUAborted([string]$RepoRoot) {
   if (-not $RepoRoot) { return $false }
   $abortFile = Join-Path $RepoRoot 'state\abort_event.json'
-  if (-not (Test-Path $abortFile)) { return $false }
-  try {
-    $raw = Get-Content -Path $abortFile -Raw -Encoding UTF8
-    if (-not $raw) { return $false }
-    $obj = $raw | ConvertFrom-Json
-    return [bool]$obj.aborted
-  } catch {
-    return $false
-  }
+  return (Test-Path -LiteralPath $abortFile)
 }
 
 function Write-CUHeartbeat([string]$HeartbeatFile, [string]$ScriptName, [datetime]$StartTime, [string]$Step, [string]$Status = 'running', [string]$Detail = '') {
-  if (-not $HeartbeatFile) { return }
   try {
-    $hbDir = Split-Path $HeartbeatFile -Parent
-    if ($hbDir -and -not (Test-Path $hbDir)) { New-Item -ItemType Directory -Path $hbDir -Force | Out-Null }
-    $payload = [ordered]@{
-      script      = $ScriptName
-      pid         = $PID
-      status      = $Status
-      step        = $Step
-      detail      = $Detail
-      started_at  = $StartTime.ToString('o')
-      updated_at  = (Get-Date).ToString('o')
-      elapsed_sec = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 1)
-    } | ConvertTo-Json -Compress
-    $tmp = "$HeartbeatFile.tmp"
-    [IO.File]::WriteAllText($tmp, $payload, [Text.UTF8Encoding]::new($false))
+    $dir = Split-Path -Parent $HeartbeatFile
+    if ($dir) { New-Item -ItemType Directory -Force $dir | Out-Null }
+    $tmp = "$HeartbeatFile.tmp.$PID"
+    [pscustomobject]@{
+      timestamp = (Get-Date).ToString('o')
+      pid = $PID
+      script = $ScriptName
+      step = $Step
+      status = $Status
+      detail = $Detail
+      elapsedSec = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 1)
+    } | ConvertTo-Json -Compress | Set-Content -Path $tmp -Encoding UTF8
     Move-Item -Path $tmp -Destination $HeartbeatFile -Force
   } catch {}
 }
@@ -72,10 +61,10 @@ function Enter-CUScriptSession(
       $text = "ERROR: $_"
     }
 
-    if ($text -like '*ABORTED_BY_USER*') {
+    if ($text -like '*ABORTED_BY_USER*' -or ($RepoRoot -and (Test-CUAborted $RepoRoot))) {
       throw 'ABORTED_BY_USER: emergency abort triggered while acquiring display lease'
     }
-    if ($text -notlike '*ERROR:*' -and $text -notlike '*DISPLAY_LEASE_CONFLICT*') {
+    if ($text -match '(?m)^leased\s+display=' -and $text -notlike '*ERROR:*' -and $text -notlike '*DISPLAY_LEASE_CONFLICT*') {
       $script:CU_LastLeaseRenew = Get-Date
       if ($WindowQuery) {
         $qWin = $WindowQuery -replace "'", "''"
@@ -108,9 +97,20 @@ function Renew-CUScriptSession(
   $qAgent = $AgentId -replace "'", "''"
   $qDisp = $Display -replace "'", "''"
   try {
-    $null = & $RunnerPath -Batch "__lease -Agent '$qAgent' -Display '$qDisp' -TtlSec $TtlSec" 2>&1
+    $out = & $RunnerPath -Batch "__lease -Agent '$qAgent' -Display '$qDisp' -TtlSec $TtlSec" 2>&1
+    $text = ($out -join "`n")
+  } catch {
+    $text = "ERROR: $_"
+  }
+  if ($text -like '*ABORTED_BY_USER*') {
+    throw 'ABORTED_BY_USER: emergency abort triggered during lease renewal'
+  }
+  if ($text -like '*DISPLAY_LEASE_CONFLICT*') {
+    throw "DISPLAY_LEASE_CONFLICT: lost display '$Display' lease during renewal ($text)"
+  }
+  if ($text -match '(?m)^leased\s+display=' -and $text -notlike '*ERROR:*') {
     $script:CU_LastLeaseRenew = Get-Date
-  } catch {}
+  }
 }
 
 function Exit-CUScriptSession(
@@ -153,18 +153,16 @@ function Invoke-CUBatch(
       $text = "ERROR: $_"
     }
 
-    if ($text -like '*ABORTED_BY_USER*') {
+    if ($text -like '*ABORTED_BY_USER*' -or ($RepoRoot -and (Test-CUAborted $RepoRoot))) {
       throw 'ABORTED_BY_USER: emergency abort triggered by user'
     }
 
-    $isTransient = ($text -match 'Pipe|daemon|cannot connect|timed out|broken pipe|Cannot find path')
-    if (-not $isTransient -or $attempt -gt $MaxRetries) {
-      return $text
+    $transient = ($text -match '(?m)^ERROR:.*(DAEMON_BUSY_TIMEOUT|DAEMON_READ_TIMEOUT|pipe is broken|broken pipe|cannot connect|client request read timeout)')
+    if ($transient -and $attempt -le $MaxRetries) {
+      Start-Sleep -Seconds $attempt
+      continue
     }
 
-    Start-Sleep -Milliseconds (400 * $attempt)
-    if ($RepoRoot -and (Test-CUAborted $RepoRoot)) {
-      throw 'ABORTED_BY_USER: emergency abort active during retry'
-    }
+    return $text
   }
 }

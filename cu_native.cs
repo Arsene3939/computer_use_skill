@@ -105,6 +105,7 @@ public static class UserPreempt {
   static int _hasPhysicalMouse = 0;
   static int _physMouseX = 0;
   static int _physMouseY = 0;
+  static long _physMouseSeq = 0;
 
   // Emergency Abort Hotkey state (default: Ctrl+Alt+Backspace)
   static volatile bool _aborted = false;
@@ -150,6 +151,7 @@ public static class UserPreempt {
   public static bool HasPhysicalMouse { get { return Volatile.Read(ref _hasPhysicalMouse) != 0; } }
   public static int LastPhysicalMouseX { get { return Volatile.Read(ref _physMouseX); } }
   public static int LastPhysicalMouseY { get { return Volatile.Read(ref _physMouseY); } }
+  public static long PhysicalMouseSeq { get { return Interlocked.Read(ref _physMouseSeq); } }
 
   public static bool IsAborted { get { return _aborted; } }
   public static long AbortGeneration { get { return Interlocked.Read(ref _abortGeneration); } }
@@ -239,6 +241,7 @@ public static class UserPreempt {
     Interlocked.Exchange(ref _hasPhysicalMouse, 1);
     Interlocked.Exchange(ref _physMouseX, x);
     Interlocked.Exchange(ref _physMouseY, y);
+    Interlocked.Increment(ref _physMouseSeq);
     TriggerPreemptAt("mouse", nowMs);
     return true;
   }
@@ -300,6 +303,7 @@ public static class UserPreempt {
     Interlocked.Exchange(ref _hasPhysicalMouse, 0);
     Interlocked.Exchange(ref _physMouseX, 0);
     Interlocked.Exchange(ref _physMouseY, 0);
+    Interlocked.Exchange(ref _physMouseSeq, 0);
     _lastSource = "";
     Volatile.Write(ref _lockDurationMs, DefaultLockDurationMs);
     Volatile.Write(ref _mouseMoveThresholdPx, DefaultMouseMoveThresholdPx);
@@ -354,7 +358,7 @@ public static class UserPreempt {
         long now = NowMs();
         long rem = RemainingLockMsAt(now);
         if (rem <= 0) {
-          if (waited && DaemonScheduler.HasActivePreBatchContext) {
+          if (waited && DaemonScheduler.IsPreBatchOwnerThread()) {
             DaemonScheduler.RefreshPreBatchUserContextOnResume();
           }
           return waited;
@@ -682,7 +686,10 @@ public static class DaemonScheduler {
   static int _preBatchPhysY = 0;
   static bool _preBatchHasPhys = false;
   static int _restoredForPreemptEpisode = 0;
+  static int _preBatchOwnerThreadId = -1;
+  static long _physSeqAfterRestore = -1;
   static bool _hasAgentCheckpoint = false;
+  static bool _agentCheckpointHasPos = false;
   static IntPtr _agentCheckpointFg = IntPtr.Zero;
   static int _agentCheckpointX = 0;
   static int _agentCheckpointY = 0;
@@ -810,8 +817,13 @@ public static class DaemonScheduler {
     return null;
   }
 
-  // Returns true if physical cursor (physX, physY) and target (clickX, clickY) reside on DIFFERENT displays.
   public static bool HasActivePreBatchContext { get { return _hasPreBatchContext; } }
+
+  public static bool IsPreBatchOwnerThread() {
+    lock (_ctxLock) {
+      return _hasPreBatchContext && _preBatchOwnerThreadId == Thread.CurrentThread.ManagedThreadId;
+    }
+  }
 
   public static void SetPreBatchUserContext(IntPtr prevFg, int prevPhysX, int prevPhysY, bool hasPrevPhys) {
     lock (_ctxLock) {
@@ -819,6 +831,13 @@ public static class DaemonScheduler {
       _preBatchPhysX = prevPhysX;
       _preBatchPhysY = prevPhysY;
       _preBatchHasPhys = hasPrevPhys;
+      _preBatchOwnerThreadId = Thread.CurrentThread.ManagedThreadId;
+      _physSeqAfterRestore = -1;
+      _hasAgentCheckpoint = false;
+      _agentCheckpointHasPos = false;
+      _agentCheckpointFg = IntPtr.Zero;
+      _agentCheckpointX = 0;
+      _agentCheckpointY = 0;
       Volatile.Write(ref _restoredForPreemptEpisode, 0);
       _hasPreBatchContext = true;
     }
@@ -827,34 +846,43 @@ public static class DaemonScheduler {
   public static void ClearPreBatchUserContext() {
     lock (_ctxLock) {
       _hasPreBatchContext = false;
+      _preBatchOwnerThreadId = -1;
+      _physSeqAfterRestore = -1;
       _preBatchFg = IntPtr.Zero;
       _preBatchHasPhys = false;
       _hasAgentCheckpoint = false;
+      _agentCheckpointHasPos = false;
       _agentCheckpointFg = IntPtr.Zero;
+      _agentCheckpointX = 0;
+      _agentCheckpointY = 0;
       Volatile.Write(ref _restoredForPreemptEpisode, 0);
     }
   }
 
   public static void RefreshPreBatchUserContextOnResume() {
     bool hadCheckpoint = false;
+    bool agentHasPos = false;
     IntPtr agentFg = IntPtr.Zero;
     int agentX = 0, agentY = 0;
     lock (_ctxLock) {
-      if (!_hasPreBatchContext) return;
+      if (!_hasPreBatchContext || _preBatchOwnerThreadId != Thread.CurrentThread.ManagedThreadId) return;
       try {
         IntPtr fg = Native.GetForegroundWindow();
         if (fg != IntPtr.Zero) _preBatchFg = fg;
       } catch { }
-      if (UserPreempt.HasPhysicalMouse) {
+      if (UserPreempt.HasPhysicalMouse && (_physSeqAfterRestore < 0 || UserPreempt.PhysicalMouseSeq != _physSeqAfterRestore)) {
         _preBatchPhysX = UserPreempt.LastPhysicalMouseX;
         _preBatchPhysY = UserPreempt.LastPhysicalMouseY;
         _preBatchHasPhys = true;
       }
+      _physSeqAfterRestore = -1;
       hadCheckpoint = _hasAgentCheckpoint;
+      agentHasPos = _agentCheckpointHasPos;
       agentFg = _agentCheckpointFg;
       agentX = _agentCheckpointX;
       agentY = _agentCheckpointY;
       _hasAgentCheckpoint = false;
+      _agentCheckpointHasPos = false;
       Volatile.Write(ref _restoredForPreemptEpisode, 0);
     }
     // Restore the interrupted batch's window focus & cursor checkpoint so remaining batch steps stay atomic.
@@ -866,9 +894,11 @@ public static class DaemonScheduler {
       }
       try {
         if (agentFg != IntPtr.Zero && Native.IsWindow(agentFg) && Native.IsWindowVisible(agentFg) && !Native.IsIconic(agentFg)) {
-          Native.ForceForeground(agentFg, false);
+          Native.ForceForegroundRaw(agentFg, false);
         }
-        Native.RestoreCursorRaw(agentX, agentY);
+        if (agentHasPos) {
+          Native.RestoreCursorRaw(agentX, agentY);
+        }
       } catch { }
     }
   }
@@ -895,19 +925,6 @@ public static class DaemonScheduler {
     if (Native.IsLeftButtonHeld) {
       try { Native.LeftUp(); } catch { }
     }
-    // Snapshot agent's interrupted cursor & foreground window so batch can resume atomically after User Lock.
-    try {
-      Native.POINT ap;
-      bool gotAp = Native.GetCursorPos(out ap);
-      IntPtr afg = Native.GetForegroundWindow();
-      lock (_ctxLock) {
-        if (_hasPreBatchContext) {
-          _agentCheckpointFg = afg;
-          if (gotAp) { _agentCheckpointX = ap.X; _agentCheckpointY = ap.Y; }
-          _hasAgentCheckpoint = true;
-        }
-      }
-    } catch { }
     Action cb = OnPreemptRestoreCallback;
     if (cb != null) {
       lock (_ctxLock) { if (_hasPreBatchContext) _hasAgentCheckpoint = true; }
@@ -926,15 +943,16 @@ public static class DaemonScheduler {
       }
       Native.POINT cur;
       bool gotCur = Native.GetCursorPos(out cur);
+      IntPtr curFg = Native.GetForegroundWindow();
       bool restored = false;
       if (_restoreCursorEnabled && hasPhys && gotCur) {
         if (IsDifferentDisplay(cur.X, cur.Y, px, py, dL, dT, dR, dB)) {
           Native.RestoreCursorRaw(px, py);
+          lock (_ctxLock) { _physSeqAfterRestore = UserPreempt.PhysicalMouseSeq; }
           restored = true;
         }
       }
       if (_restoreFocusEnabled && prevFg != IntPtr.Zero) {
-        IntPtr curFg = Native.GetForegroundWindow();
         if (curFg != prevFg && Native.IsWindow(prevFg) && Native.IsWindowVisible(prevFg) && !Native.IsIconic(prevFg)) {
           Native.RECT fr;
           if (Native.GetWindowRect(prevFg, out fr)) {
@@ -948,9 +966,19 @@ public static class DaemonScheduler {
               ay = (ar.Top + ar.Bottom) / 2;
             }
             if (IsDifferentDisplay(ax, ay, fcx, fcy, dL, dT, dR, dB)) {
-              Native.ForceForeground(prevFg, false);
+              Native.ForceForegroundRaw(prevFg, false);
               restored = true;
             }
+          }
+        }
+      }
+      if (restored) {
+        lock (_ctxLock) {
+          if (_hasPreBatchContext) {
+            _agentCheckpointFg = curFg;
+            _agentCheckpointHasPos = gotCur;
+            if (gotCur) { _agentCheckpointX = cur.X; _agentCheckpointY = cur.Y; }
+            _hasAgentCheckpoint = true;
           }
         }
       }
@@ -958,6 +986,53 @@ public static class DaemonScheduler {
     } catch { return false; }
   }
 
+  public static bool RestoreUserContextOnBatchEnd() {
+    if (UserPreempt.IsPreempted() || UserPreempt.IsAborted) return false;
+    IntPtr prevFg;
+    int px, py;
+    bool hasPhys;
+    lock (_ctxLock) {
+      if (!_hasPreBatchContext) return false;
+      prevFg = _preBatchFg;
+      px = _preBatchPhysX;
+      py = _preBatchPhysY;
+      hasPhys = _preBatchHasPhys;
+    }
+    bool wantCursor = _restoreCursorEnabled && hasPhys;
+    bool wantFocus = _restoreFocusEnabled && prevFg != IntPtr.Zero;
+    if (!wantCursor && !wantFocus) return false;
+    try {
+      List<Native.Display> disps = Native.Displays();
+      if (disps == null || disps.Count < 2) return false;
+      int n = disps.Count;
+      int[] dL = new int[n], dT = new int[n], dR = new int[n], dB = new int[n];
+      for (int i = 0; i < n; i++) {
+        dL[i] = disps[i].Bounds.Left; dT[i] = disps[i].Bounds.Top;
+        dR[i] = disps[i].Bounds.Right; dB[i] = disps[i].Bounds.Bottom;
+      }
+      Native.POINT cur;
+      if (!Native.GetCursorPos(out cur)) return false;
+      bool restored = false;
+      if (wantCursor && IsDifferentDisplay(cur.X, cur.Y, px, py, dL, dT, dR, dB)) {
+        Native.RestoreCursorSilent(px, py);
+        restored = true;
+      }
+      if (wantFocus && Native.IsWindow(prevFg) && Native.IsWindowVisible(prevFg) && !Native.IsIconic(prevFg) && Native.GetForegroundWindow() != prevFg) {
+        Native.RECT fr;
+        if (Native.GetWindowRect(prevFg, out fr)) {
+          int fcx = (fr.Left + fr.Right) / 2;
+          int fcy = (fr.Top + fr.Bottom) / 2;
+          if (IsDifferentDisplay(cur.X, cur.Y, fcx, fcy, dL, dT, dR, dB)) {
+            Native.ForceForegroundRaw(prevFg, false);
+            restored = true;
+          }
+        }
+      }
+      return restored;
+    } catch { return false; }
+  }
+
+  // Returns true if physical cursor (physX, physY) and target (clickX, clickY) reside on DIFFERENT displays.
   public static bool IsDifferentDisplay(int clickX, int clickY, int physX, int physY, int[] lefts, int[] tops, int[] rights, int[] bottoms) {
     if (lefts == null || lefts.Length < 2) return false;
     int dClick = -1, dPhys = -1;
@@ -1480,6 +1555,12 @@ public static class Native {
 
   public static bool ForceForeground(IntPtr h, bool maximize) {
     UserPreempt.WaitIfPreempted();
+    return ForceForegroundRaw(h, maximize);
+  }
+
+  // Focuses a window without blocking on UserPreempt.WaitIfPreempted (used for immediate preempt restore & resume).
+  public static bool ForceForegroundRaw(IntPtr h, bool maximize) {
+    if (UserPreempt.IsAborted) return false;
     if (IsIconic(h)) ShowWindow(h, 9);
     if (maximize) ShowWindow(h, 3);
     IntPtr fg = GetForegroundWindow();
