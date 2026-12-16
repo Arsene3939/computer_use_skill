@@ -57,6 +57,7 @@ function Invoke-CU([string[]]$Batch) {
   # 直接在本程序呼叫 client（每次 ~50 ms），並支援 daemon 重啟退避重試、Display Lease 續約與緊急中止偵測
   Invoke-LeaseRenew
   try {
+    $Batch = Add-CUAutoActivate $Batch 'NTE'
     $res = (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $Display $AgentId)
     if ($script:LeaseHeld -and $res -like '*DISPLAY_LEASE_DENIED*') {
       $script:LeaseHeld = $false

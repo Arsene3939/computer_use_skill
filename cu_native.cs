@@ -1596,10 +1596,12 @@ public static class Native {
 
   // Focuses a window without blocking on UserPreempt.WaitIfPreempted (used for immediate preempt restore & resume).
   public static bool ForceForegroundRaw(IntPtr h, bool maximize) {
-    if (UserPreempt.IsAborted) return false;
+    if (UserPreempt.IsAborted || h == IntPtr.Zero) return false;
+    IntPtr fg = GetForegroundWindow();
+    if (!maximize && !IsIconic(h) && fg == h) return true;
     if (IsIconic(h)) ShowWindow(h, 9);
     if (maximize) ShowWindow(h, 3);
-    IntPtr fg = GetForegroundWindow();
+    fg = GetForegroundWindow();
     uint dummy;
     uint fgThread = GetWindowThreadProcessId(fg, out dummy);
     uint myThread = GetCurrentThreadId();
