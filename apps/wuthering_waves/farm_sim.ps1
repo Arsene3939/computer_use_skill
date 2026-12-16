@@ -89,7 +89,7 @@ function ConvertFrom-OcrOutput([string]$out) {
 
 # 一次截圖＋OCR，判斷：領獎窗已開 / 「F 領取獎勵」互動提示 / 寶箱標記
 #   標記圖示（白色圓環）一律用像素偵測找位置（marker_finder.ps1）：
-#   - 目標在視野內：圖示下方有「N米」距離字 → Marker（字很小，只在圖示下方小範圍用 -Scale 3 讀）
+#   - 目標在視野內：圖示下方有「N米」距離字 → Marker（優先 OneOCR 原圖辨識，fallback 二值化 OCR，見 marker_finder.ps1）
 #   - 目標在視野外：圖示沿橢圓貼邊、帶 < > 箭頭、沒有距離字 → Icon
 function Read-RewardState($scr) {
   $out = Invoke-CU @("screenshot -NoGrid", "ocr")
@@ -103,7 +103,7 @@ function Read-RewardState($scr) {
   $ic = $null; $dist = $null
   if ($png -and (Test-Path $png)) {
     $ic = Find-MarkerIcon $png
-    if ($ic) { $dist = Read-MarkerDistance $png $ic.X $ic.Y }   # 二值化 OCR，白字疊在亮背景上也讀得到
+    if ($ic) { $dist = Read-MarkerDistance $png $ic.X $ic.Y }   # 優先 OneOCR，不可用時 fallback 二值化 OCR
     Remove-Item $png -ErrorAction SilentlyContinue   # 全解析度截圖每張 ~2MB，用完即刪
   }
 
@@ -216,7 +216,7 @@ function Find-And-Open-Reward {
             Reset-Pitch
             continue
           }
-          # 在中央卻沒有距離字 → 多半在身後（距離字已用二值化 OCR，中央的前方目標一般讀得到）；連 2 次才轉半圈
+          # 在中央卻沒有距離字 → 多半在身後（距離字已由 OneOCR／二值化 OCR 辨識，中央前方目標一般讀得到）；連 2 次才轉半圈
           $noTextAhead++
           if ($noTextAhead -ge 2) {
             $noTextAhead = 0

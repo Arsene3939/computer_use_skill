@@ -142,7 +142,7 @@ def main():
                 from PIL import Image
                 import numpy as np
                 raw_bytes = base64.b64decode(png_b64)
-                img_input = np.array(Image.open(io.BytesIO(raw_bytes)).convert("RGB"))
+                img_input = np.array(Image.open(io.BytesIO(raw_bytes)).convert("RGB"))[:, :, ::-1].copy()
             except Exception as exc:
                 print(json.dumps({"error": f"bad png_b64: {exc}"}, ensure_ascii=False), flush=True)
                 continue

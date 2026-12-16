@@ -441,6 +441,8 @@ public static class OneOcr {
   private static extern IntPtr LoadLibraryEx(string lpFileName, IntPtr hFile, uint dwFlags);
   [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
   private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool FreeLibrary(IntPtr hModule);
 
   public static bool IsReady { get { return _ready; } }
   public static string LastError { get { return _lastError; } }
@@ -476,22 +478,25 @@ public static class OneOcr {
     b = Math.Max(t, Math.Min(maxH, (int)Math.Round(maxY)));
   }
 
-  private static string FindOneOcrDir(string rootDir) {
-    var candidates = new List<string>();
+  private static List<string> FindOneOcrDirs(string rootDir) {
+    var raw = new List<string>();
     string envDir = Environment.GetEnvironmentVariable("ONEOCR_DIR");
-    if (!string.IsNullOrEmpty(envDir)) candidates.Add(envDir);
+    if (!string.IsNullOrEmpty(envDir)) raw.Add(envDir);
     if (!string.IsNullOrEmpty(rootDir)) {
-      candidates.Add(Path.Combine(rootDir, "ocr", "oneocr"));
-      candidates.Add(Path.Combine(rootDir, "bin", "oneocr"));
-      candidates.Add(rootDir);
+      raw.Add(Path.Combine(rootDir, "ocr", "oneocr"));
+      raw.Add(Path.Combine(rootDir, "bin", "oneocr"));
+      raw.Add(rootDir);
     }
     string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-    if (!string.IsNullOrEmpty(home)) candidates.Add(Path.Combine(home, ".config", "oneocr"));
+    if (!string.IsNullOrEmpty(home)) raw.Add(Path.Combine(home, ".config", "oneocr"));
 
-    foreach (var dir in candidates) {
+    var found = new List<string>();
+    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    foreach (var dir in raw) {
       try {
-        if (!string.IsNullOrEmpty(dir) && File.Exists(Path.Combine(dir, "oneocr.dll")) && File.Exists(Path.Combine(dir, "oneocr.onemodel")))
-          return dir;
+        if (!string.IsNullOrEmpty(dir) && seen.Add(dir) &&
+            File.Exists(Path.Combine(dir, "oneocr.dll")) && File.Exists(Path.Combine(dir, "oneocr.onemodel")))
+          found.Add(dir);
       } catch { }
     }
 
@@ -507,15 +512,15 @@ public static class OneOcr {
               if (string.IsNullOrEmpty(root)) continue;
               string[] subs = new string[] { Path.Combine(root, "SnippingTool"), root };
               foreach (var d in subs) {
-                if (File.Exists(Path.Combine(d, "oneocr.dll")) && File.Exists(Path.Combine(d, "oneocr.onemodel")))
-                  return d;
+                if (seen.Add(d) && File.Exists(Path.Combine(d, "oneocr.dll")) && File.Exists(Path.Combine(d, "oneocr.onemodel")))
+                  found.Add(d);
               }
             }
           }
         }
       }
     } catch { }
-    return null;
+    return found;
   }
 
   private static string StageIfWindowsApps(string dir) {
@@ -540,73 +545,125 @@ public static class OneOcr {
     return dir;
   }
 
+  private static void CleanupFailedInit(IntPtr dll, long initOpt, long pipeline, long procOpt,
+      FnRelease fnRelInit, FnRelease fnRelPipe, FnRelease fnRelProc) {
+    try { if (procOpt != 0 && fnRelProc != null) fnRelProc(procOpt); } catch { }
+    try { if (pipeline != 0 && fnRelPipe != null) fnRelPipe(pipeline); } catch { }
+    try { if (initOpt != 0 && fnRelInit != null) fnRelInit(initOpt); } catch { }
+    try { if (dll != IntPtr.Zero) FreeLibrary(dll); } catch { }
+  }
+
   public static bool Init(string rootDir) {
     lock (_lock) {
       if (_attempted) return _ready;
       _attempted = true;
-      string dir = FindOneOcrDir(rootDir);
-      if (string.IsNullOrEmpty(dir)) {
+      var dirs = FindOneOcrDirs(rootDir);
+      if (dirs.Count == 0) {
         _lastError = "oneocr.dll / oneocr.onemodel not found (checked ocr/oneocr, ~/.config/oneocr, ScreenSketch)";
         return false;
       }
-      dir = StageIfWindowsApps(dir);
-      string dllPath = Path.Combine(dir, "oneocr.dll");
-      string modelPath = Path.Combine(dir, "oneocr.onemodel");
 
-      // LOAD_WITH_ALTERED_SEARCH_PATH (0x8) resolves onnxruntime.dll in the same directory
-      _dllHandle = LoadLibraryEx(dllPath, IntPtr.Zero, 0x00000008);
-      if (_dllHandle == IntPtr.Zero) {
-        _lastError = "LoadLibraryEx failed for " + dllPath + " (err=" + Marshal.GetLastWin32Error() + ")";
-        return false;
+      var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      var errors = new List<string>();
+      foreach (string rawDir in dirs) {
+        string dir = StageIfWindowsApps(rawDir);
+        if (!tried.Add(dir)) continue;
+
+        string dllPath = Path.Combine(dir, "oneocr.dll");
+        string modelPath = Path.Combine(dir, "oneocr.onemodel");
+
+        // LOAD_WITH_ALTERED_SEARCH_PATH (0x8) resolves onnxruntime.dll in the same directory
+        IntPtr dll = LoadLibraryEx(dllPath, IntPtr.Zero, 0x00000008);
+        if (dll == IntPtr.Zero) {
+          errors.Add("LoadLibraryEx failed for " + dllPath + " (err=" + Marshal.GetLastWin32Error() + ")");
+          continue;
+        }
+
+        var fnCreateInit = GetFn<FnCreateInitOpts>(dll, "CreateOcrInitOptions");
+        var fnDelay = GetFn<FnSetDelayLoad>(dll, "OcrInitOptionsSetUseModelDelayLoad");
+        var fnCreatePipe = GetFn<FnCreatePipeline>(dll, "CreateOcrPipeline");
+        var fnCreateProc = GetFn<FnCreateProcOpts>(dll, "CreateOcrProcessOptions");
+        var fnMaxLines = GetFn<FnSetMaxLines>(dll, "OcrProcessOptionsSetMaxRecognitionLineCount");
+        var fnRun = GetFn<FnRunPipeline>(dll, "RunOcrPipeline");
+        var fnLineCount = GetFn<FnGetLineCount>(dll, "GetOcrLineCount");
+        var fnLine = GetFn<FnGetLine>(dll, "GetOcrLine");
+        var fnLineContent = GetFn<FnGetLineContent>(dll, "GetOcrLineContent");
+        var fnLineBBox = GetFn<FnGetLineBBox>(dll, "GetOcrLineBoundingBox");
+        var fnWordCount = GetFn<FnGetWordCount>(dll, "GetOcrLineWordCount");
+        var fnWord = GetFn<FnGetWord>(dll, "GetOcrWord");
+        var fnWordContent = GetFn<FnGetWordContent>(dll, "GetOcrWordContent");
+        var fnWordBBox = GetFn<FnGetWordBBox>(dll, "GetOcrWordBoundingBox");
+        var fnRelResult = GetFn<FnRelease>(dll, "ReleaseOcrResult");
+        var fnRelInit = GetFn<FnRelease>(dll, "ReleaseOcrInitOptions");
+        var fnRelPipe = GetFn<FnRelease>(dll, "ReleaseOcrPipeline");
+        var fnRelProc = GetFn<FnRelease>(dll, "ReleaseOcrProcessOptions");
+
+        if (fnCreateInit == null || fnCreatePipe == null || fnCreateProc == null || fnRun == null ||
+            fnLineCount == null || fnLine == null || fnLineContent == null) {
+          errors.Add(dllPath + ": missing required exports");
+          CleanupFailedInit(dll, 0, 0, 0, fnRelInit, fnRelPipe, fnRelProc);
+          continue;
+        }
+
+        long initOpt = 0;
+        long pipeline = 0;
+        long procOpt = 0;
+
+        if (fnCreateInit(out initOpt) != 0) {
+          errors.Add(dllPath + ": CreateOcrInitOptions failed");
+          CleanupFailedInit(dll, initOpt, pipeline, procOpt, fnRelInit, fnRelPipe, fnRelProc);
+          continue;
+        }
+        if (fnDelay != null) fnDelay(initOpt, 0);
+
+        byte[] mpBytes = Encoding.UTF8.GetBytes(modelPath + "\0");
+        byte[] mkBytes = Encoding.UTF8.GetBytes(ModelKey + "\0");
+        IntPtr mpPtr = Marshal.AllocHGlobal(mpBytes.Length);
+        IntPtr mkPtr = Marshal.AllocHGlobal(mkBytes.Length);
+        long rc;
+        try {
+          Marshal.Copy(mpBytes, 0, mpPtr, mpBytes.Length);
+          Marshal.Copy(mkBytes, 0, mkPtr, mkBytes.Length);
+          rc = fnCreatePipe(mpPtr, mkPtr, initOpt, out pipeline);
+        } finally {
+          Marshal.FreeHGlobal(mpPtr);
+          Marshal.FreeHGlobal(mkPtr);
+        }
+        if (rc != 0 || pipeline == 0) {
+          errors.Add(dllPath + ": CreateOcrPipeline failed (rc=" + rc + ")");
+          CleanupFailedInit(dll, initOpt, pipeline, procOpt, fnRelInit, fnRelPipe, fnRelProc);
+          continue;
+        }
+
+        if (fnCreateProc(out procOpt) != 0) {
+          errors.Add(dllPath + ": CreateOcrProcessOptions failed");
+          CleanupFailedInit(dll, initOpt, pipeline, procOpt, fnRelInit, fnRelPipe, fnRelProc);
+          continue;
+        }
+        if (fnMaxLines != null) fnMaxLines(procOpt, 1000);
+
+        _dllHandle = dll;
+        _initOpt = initOpt;
+        _pipeline = pipeline;
+        _procOpt = procOpt;
+        _fnRun = fnRun;
+        _fnLineCount = fnLineCount;
+        _fnLine = fnLine;
+        _fnLineContent = fnLineContent;
+        _fnLineBBox = fnLineBBox;
+        _fnWordCount = fnWordCount;
+        _fnWord = fnWord;
+        _fnWordContent = fnWordContent;
+        _fnWordBBox = fnWordBBox;
+        _fnReleaseResult = fnRelResult;
+        _modelDir = dir;
+        _ready = true;
+        _lastError = "";
+        return true;
       }
 
-      var fnCreateInit = GetFn<FnCreateInitOpts>(_dllHandle, "CreateOcrInitOptions");
-      var fnDelay = GetFn<FnSetDelayLoad>(_dllHandle, "OcrInitOptionsSetUseModelDelayLoad");
-      var fnCreatePipe = GetFn<FnCreatePipeline>(_dllHandle, "CreateOcrPipeline");
-      var fnCreateProc = GetFn<FnCreateProcOpts>(_dllHandle, "CreateOcrProcessOptions");
-      var fnMaxLines = GetFn<FnSetMaxLines>(_dllHandle, "OcrProcessOptionsSetMaxRecognitionLineCount");
-      _fnRun = GetFn<FnRunPipeline>(_dllHandle, "RunOcrPipeline");
-      _fnLineCount = GetFn<FnGetLineCount>(_dllHandle, "GetOcrLineCount");
-      _fnLine = GetFn<FnGetLine>(_dllHandle, "GetOcrLine");
-      _fnLineContent = GetFn<FnGetLineContent>(_dllHandle, "GetOcrLineContent");
-      _fnLineBBox = GetFn<FnGetLineBBox>(_dllHandle, "GetOcrLineBoundingBox");
-      _fnWordCount = GetFn<FnGetWordCount>(_dllHandle, "GetOcrLineWordCount");
-      _fnWord = GetFn<FnGetWord>(_dllHandle, "GetOcrWord");
-      _fnWordContent = GetFn<FnGetWordContent>(_dllHandle, "GetOcrWordContent");
-      _fnWordBBox = GetFn<FnGetWordBBox>(_dllHandle, "GetOcrWordBoundingBox");
-      _fnReleaseResult = GetFn<FnRelease>(_dllHandle, "ReleaseOcrResult");
-
-      if (fnCreateInit == null || fnCreatePipe == null || fnCreateProc == null || _fnRun == null ||
-          _fnLineCount == null || _fnLine == null || _fnLineContent == null) {
-        _lastError = "oneocr.dll missing required exports";
-        return false;
-      }
-
-      if (fnCreateInit(out _initOpt) != 0) { _lastError = "CreateOcrInitOptions failed"; return false; }
-      if (fnDelay != null) fnDelay(_initOpt, 0);
-
-      byte[] mpBytes = Encoding.UTF8.GetBytes(modelPath + "\0");
-      byte[] mkBytes = Encoding.UTF8.GetBytes(ModelKey + "\0");
-      IntPtr mpPtr = Marshal.AllocHGlobal(mpBytes.Length);
-      IntPtr mkPtr = Marshal.AllocHGlobal(mkBytes.Length);
-      long rc;
-      try {
-        Marshal.Copy(mpBytes, 0, mpPtr, mpBytes.Length);
-        Marshal.Copy(mkBytes, 0, mkPtr, mkBytes.Length);
-        rc = fnCreatePipe(mpPtr, mkPtr, _initOpt, out _pipeline);
-      } finally {
-        Marshal.FreeHGlobal(mpPtr);
-        Marshal.FreeHGlobal(mkPtr);
-      }
-      if (rc != 0 || _pipeline == 0) { _lastError = "CreateOcrPipeline failed (rc=" + rc + ")"; return false; }
-
-      if (fnCreateProc(out _procOpt) != 0) { _lastError = "CreateOcrProcessOptions failed"; return false; }
-      if (fnMaxLines != null) fnMaxLines(_procOpt, 1000);
-
-      _modelDir = dir;
-      _ready = true;
-      _lastError = "";
-      return true;
+      _lastError = string.Join("; ", errors.ToArray());
+      return false;
     }
   }
 

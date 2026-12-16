@@ -422,21 +422,32 @@ def find_and_select_extra(tw_name, jp_name, jp, tw, tmp_img, use_ja_ocr=False, m
     scroll_phone_to_top(jp)  # synced scroll brings both TW and JP to top
     time.sleep(0.4)
 
+    target_tw = norm_name(tw_name, "")
+    y_min = tw.t + round(tw.h * 0.28)
+    y_max = tw.t + round(tw.h * 0.855)
     tw_pt = None
     avatar_tpl = None
+    prev_sig = None
     for step in range(max_scrolls):
         lines = ocr_rel(tw, 0.055, 0.22, 0.31, 0.66, scale=1)
+        page_sig = [t for t, _, y in lines if y_min <= y <= y_max]
         for txt, cx, cy in lines:
-            if tw_name in txt:
+            if not (y_min <= cy <= y_max):
+                continue
+            if norm_name(txt, "") == target_tw:
                 img = grab_screen(tmp_img)
                 if cy - round(tw.h * 0.10) >= tw.t + round(tw.h * 0.20):
                     avatar_tpl = crop_inner_avatar(img, tw, cx, cy)
                     tw_pt = (cx, cy - round(tw.h * 0.05))
-                    print(f"  TW found '{tw_name}' at ({cx},{cy}) on scroll {step}")
+                    print(f"  TW found '{tw_name}' (raw='{txt}') at ({cx},{cy}) on scroll {step}")
                     break
         if tw_pt and avatar_tpl is not None:
             break
-        drag_rel(jp, 0.2185, 0.74, 0.2185, 0.38, wait_ms=500)
+        sig = tuple(page_sig)
+        if prev_sig is not None and sig == prev_sig:
+            break
+        prev_sig = sig
+        scroll_phone_step(jp)
 
     if not tw_pt or avatar_tpl is None:
         print(f"  [WARN] Could not find '{tw_name}' on TW!")
@@ -461,7 +472,7 @@ def find_and_select_extra(tw_name, jp_name, jp, tw, tmp_img, use_ja_ocr=False, m
                 if score >= 0.80:
                     print(f"  JP matched '{tw_name}' score={score:.3f} at ({jx},{jy}) on scroll {step}")
                     break
-                drag_rel(jp, 0.2185, 0.74, 0.2185, 0.38, wait_ms=450)
+                scroll_phone_step(jp)
             else:
                 print(f"  [WARN] JP best match for '{tw_name}' was only {best[0]:.3f} -> aborting select")
                 return False

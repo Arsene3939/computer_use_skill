@@ -351,13 +351,18 @@ function Get-RapidOcrWorker([string]$langTag = '') {
   if ($global:CU_RapidOcrWorkers.ContainsKey($key)) {
     $w = $global:CU_RapidOcrWorkers[$key]
     if ($w -and $w.Proc -and (-not $w.Proc.HasExited)) { return $w }
+    if ($w -and $w.Proc) { try { $w.Proc.Dispose() } catch { } }
     $global:CU_RapidOcrWorkers.Remove($key)
   }
-  if ($global:CU_RapidOcrErrors.ContainsKey($key)) { return $null }
+  if ($global:CU_RapidOcrErrors.ContainsKey($key)) {
+    $errInfo = $global:CU_RapidOcrErrors[$key]
+    if ($errInfo -and (([DateTime]::UtcNow - $errInfo.At).TotalSeconds -lt 60)) { return $null }
+    $global:CU_RapidOcrErrors.Remove($key)
+  }
 
   $scriptPath = Join-Path $PSScriptRoot 'tools\rapidocr_worker.py'
   if (-not (Test-Path $scriptPath)) {
-    $global:CU_RapidOcrErrors[$key] = "tools\rapidocr_worker.py not found"
+    $global:CU_RapidOcrErrors[$key] = @{ Msg = "tools\rapidocr_worker.py not found"; At = [DateTime]::UtcNow }
     return $null
   }
   $lastErr = 'Python with rapidocr not found'
@@ -383,8 +388,9 @@ function Get-RapidOcrWorker([string]$langTag = '') {
       $proc = [System.Diagnostics.Process]::Start($psi)
       if (-not $proc) { continue }
       $task = $proc.StandardOutput.ReadLineAsync()
-      if (-not $task.Wait(20000)) {
+      if (-not $task.Wait(30000)) {
         try { $proc.Kill() } catch { }
+        try { $proc.Dispose() } catch { }
         $lastErr = "RapidOCR worker startup timeout ($py)"
         continue
       }
@@ -392,62 +398,70 @@ function Get-RapidOcrWorker([string]$langTag = '') {
       if (-not $line) {
         $errOut = try { $proc.StandardError.ReadToEnd().Trim() } catch { '' }
         try { $proc.Kill() } catch { }
+        try { $proc.Dispose() } catch { }
         $lastErr = if ($errOut) { $errOut } else { "RapidOCR worker exited ($py)" }
         continue
       }
       $hs = $line | ConvertFrom-Json
       if ($hs.ready) {
-        $w = [pscustomobject]@{ Proc = $proc; In = $proc.StandardInput; Out = $proc.StandardOutput }
+        # Drain stderr continuously to prevent OS pipe buffer deadlock on long-running workers
+        $null = $proc.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $stdinWriter = New-Object System.IO.StreamWriter($proc.StandardInput.BaseStream, $utf8NoBom)
+        $stdinWriter.AutoFlush = $true
+        $w = [pscustomobject]@{ Proc = $proc; In = $stdinWriter; Out = $proc.StandardOutput }
         $global:CU_RapidOcrWorkers[$key] = $w
         return $w
       }
       $lastErr = if ($hs.error) { [string]$hs.error } else { 'RapidOCR init failed' }
       try { $proc.Kill() } catch { }
+      try { $proc.Dispose() } catch { }
       continue
     } catch {
       $lastErr = $_.Exception.Message
     }
   }
-  $global:CU_RapidOcrErrors[$key] = $lastErr
+  $global:CU_RapidOcrErrors[$key] = @{ Msg = $lastErr; At = [DateTime]::UtcNow }
   return $null
 }
 
 function Invoke-RapidOcrBitmap([System.Drawing.Bitmap]$bmp, [string]$langTag, [double]$f) {
   $w = Get-RapidOcrWorker $langTag
   if (-not $w) { return $null }
-  $tmp = Join-Path ([IO.Path]::GetTempPath()) ("cu_rocr_" + [Guid]::NewGuid().ToString('N') + '.png')
+  $ms = New-Object IO.MemoryStream
   try {
-    $bmp.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png)
-    $req = (@{ path = $tmp } | ConvertTo-Json -Compress)
-    $w.In.WriteLine($req)
-    $w.In.Flush()
-    $task = $w.Out.ReadLineAsync()
-    if (-not $task.Wait(25000) -or (-not $task.Result)) {
-      throw 'RapidOCR worker timeout or EOF'
-    }
-    $rep = $task.Result | ConvertFrom-Json
-    if ($rep.error) { throw [string]$rep.error }
-    $out = @()
-    foreach ($ln in @($rep.lines)) {
-      if (-not $ln -or (-not $ln.text)) { continue }
-      $txt = [string]$ln.text
-      $norm = ($txt -replace '\s', '').ToLower()
-      if (-not $norm) { continue }
-      $L = [int]($cap.L + $ln.l / $f); $T = [int]($cap.T + $ln.t / $f)
-      $R = [int]($cap.L + $ln.r / $f); $B = [int]($cap.T + $ln.b / $f)
-      $len = $norm.Length
-      $words = @()
-      for ($ci = 0; $ci -lt $len; $ci++) {
-        $wl = [int]($L + ($R - $L) * $ci / $len)
-        $wr = [int]($L + ($R - $L) * ($ci + 1) / $len)
-        $words += [pscustomobject]@{ Norm = $norm.Substring($ci, 1); L = $wl; T = $T; R = $wr; B = $B }
-      }
-      $out += [pscustomobject]@{ Text = $txt; Norm = $norm; Words = $words }
-    }
-    return ,$out
+    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+    $b64 = [Convert]::ToBase64String($ms.ToArray())
   } finally {
-    try { if (Test-Path $tmp) { Remove-Item $tmp -Force } } catch { }
+    $ms.Dispose()
   }
+  $req = '{"png_b64":"' + $b64 + '"}'
+  $w.In.WriteLine($req)
+  $w.In.Flush()
+  $task = $w.Out.ReadLineAsync()
+  if (-not $task.Wait(25000) -or (-not $task.Result)) {
+    throw 'RapidOCR worker timeout or EOF'
+  }
+  $rep = $task.Result | ConvertFrom-Json
+  if ($rep.error) { throw [string]$rep.error }
+  $out = @()
+  foreach ($ln in @($rep.lines)) {
+    if (-not $ln -or (-not $ln.text)) { continue }
+    $txt = [string]$ln.text
+    $norm = ($txt -replace '\s', '').ToLower()
+    if (-not $norm) { continue }
+    $L = [int]($cap.L + $ln.l / $f); $T = [int]($cap.T + $ln.t / $f)
+    $R = [int]($cap.L + $ln.r / $f); $B = [int]($cap.T + $ln.b / $f)
+    $len = $norm.Length
+    $words = @()
+    for ($ci = 0; $ci -lt $len; $ci++) {
+      $wl = [int]($L + ($R - $L) * $ci / $len)
+      $wr = [int]($L + ($R - $L) * ($ci + 1) / $len)
+      $words += [pscustomobject]@{ Norm = $norm.Substring($ci, 1); L = $wl; T = $T; R = $wr; B = $B }
+    }
+    $out += [pscustomobject]@{ Text = $txt; Norm = $norm; Words = $words }
+  }
+  return ,$out
 }
 
 # OCR the capture area -> lines: Text, Norm (no whitespace, lower-case), Words (Norm text + GLOBAL rect)
@@ -456,7 +470,10 @@ function Get-OcrLines {
   $f = if ($Scale -gt 1) { $Scale } else { 1 }
   if ($f -ne 1) { $big = Resize-Bitmap $bmp $f; $bmp.Dispose(); $bmp = $big }
   try {
-    $wantEngine = if ($OcrEngine -and $OcrEngine -ne 'auto') { $OcrEngine } elseif ($env:CU_OCR_ENGINE) { $env:CU_OCR_ENGINE.ToLower() } else { 'auto' }
+    $wantEngine = if ($OcrEngine -and $OcrEngine -ne 'auto') { $OcrEngine.ToLower() } elseif ($env:CU_OCR_ENGINE) { $env:CU_OCR_ENGINE.ToLower() } else { 'auto' }
+    if ($wantEngine -notin 'auto', 'oneocr', 'rapidocr', 'windows_ocr') {
+      throw "Unknown OcrEngine '$wantEngine' (expected: auto, oneocr, rapidocr, windows_ocr)"
+    }
     $oneErr = ''
     # 1) Primary: local Windows 11 OneOCR (native neural engine, same as Win+Shift+T)
     if ($wantEngine -in 'auto', 'oneocr') {
@@ -502,12 +519,13 @@ function Get-OcrLines {
           return $rLines
         }
         $langKey = if ($Lang) { $Lang.ToLower() } else { 'zh-hant' }
-        $rapidErr = if ($global:CU_RapidOcrErrors -and $global:CU_RapidOcrErrors.ContainsKey($langKey)) { $global:CU_RapidOcrErrors[$langKey] } else { 'RapidOCR unavailable' }
+        $rapidErr = if ($global:CU_RapidOcrErrors -and $global:CU_RapidOcrErrors.ContainsKey($langKey)) { $global:CU_RapidOcrErrors[$langKey].Msg } else { 'RapidOCR unavailable' }
       } catch {
         $rapidErr = $_.Exception.Message
         $langKey = if ($Lang) { $Lang.ToLower() } else { 'zh-hant' }
         if ($global:CU_RapidOcrWorkers -and $global:CU_RapidOcrWorkers.ContainsKey($langKey)) {
           try { $global:CU_RapidOcrWorkers[$langKey].Proc.Kill() } catch { }
+          try { $global:CU_RapidOcrWorkers[$langKey].Proc.Dispose() } catch { }
           $global:CU_RapidOcrWorkers.Remove($langKey)
         }
       }
@@ -519,8 +537,20 @@ function Get-OcrLines {
     $winReason = if ($isFbWin) { "OneOCR unavailable ($oneErr); RapidOCR unavailable ($rapidErr); fell back to Windows.Media.Ocr" } else { "forced windows_ocr" }
     Set-OcrBackendStatus 'windows_ocr' $isFbWin $winReason
     $eng = Initialize-WinOcr $Lang
+    $winBmp = $bmp
+    $winF = [double]$f
+    $disposeWinBmp = $false
+    if ($f -eq 1 -and ($bmp.Width -le 600 -or $bmp.Height -le 450)) {
+      $winBmp = Resize-Bitmap $bmp 2
+      $winF = 2.0
+      $disposeWinBmp = $true
+    }
     $ms = New-Object IO.MemoryStream
-    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp); $ms.Position = 0
+    try {
+      $winBmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp); $ms.Position = 0
+    } finally {
+      if ($disposeWinBmp) { $winBmp.Dispose() }
+    }
     $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
     $dec = Wait-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
     $sb = Wait-WinRT ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
@@ -532,8 +562,8 @@ function Get-OcrLines {
           $r = $wd.BoundingRect
           [pscustomobject]@{
             Norm = ($wd.Text -replace '\s', '').ToLower()
-            L = [int]($cap.L + $r.X / $f); T = [int]($cap.T + $r.Y / $f)
-            R = [int]($cap.L + ($r.X + $r.Width) / $f); B = [int]($cap.T + ($r.Y + $r.Height) / $f)
+            L = [int]($cap.L + $r.X / $winF); T = [int]($cap.T + $r.Y / $winF)
+            R = [int]($cap.L + ($r.X + $r.Width) / $winF); B = [int]($cap.T + ($r.Y + $r.Height) / $winF)
           }
         })
       if (-not $words.Count) { continue }

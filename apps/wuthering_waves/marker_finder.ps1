@@ -136,39 +136,39 @@ function Try-WWOneOcr {
 function Read-MarkerDistance([string]$png, [int]$ix, [int]$iy) {
   Add-Type -AssemblyName System.Drawing
   $src = [Drawing.Bitmap]::FromFile($png)
-  if (Try-WWOneOcr) {
-    try {
-      $k = $src.Height / 1080.0
-      $w = [int](150 * $k); $h = [int](40 * $k)
-      $x0 = [math]::Max(0, $ix - [int]($w / 2)); $y0 = [math]::Max(0, $iy + [int](24 * $k))
-      $w = [math]::Min($w, $src.Width - $x0); $h = [math]::Min($h, $src.Height - $y0)
-      $rect = New-Object Drawing.Rectangle $x0, $y0, $w, $h
-      $crop = $src.Clone($rect, $src.PixelFormat)
-      try {
-        $lines = [CU.OneOcr]::Recognize($crop)
-        $txt = (($lines | ForEach-Object { $_.Text }) -join ' ') -replace '\s', ''
-        if ($txt -match '(\d{1,3}(?:\.\d)?)米') {
-          $src.Dispose()
-          return [double]$Matches[1]
-        }
-        # OneOCR ran cleanly on the raw crop without throwing -> skip legacy binarized Windows.Media.Ocr
-        $src.Dispose()
-        return $null
-      } finally { $crop.Dispose() }
-    } catch { }
-  }
-  Initialize-WWOcr
-  if (-not $script:WWOcr) { $src.Dispose(); return $null }
+  $imgs = @()
   try {
+    if (Try-WWOneOcr) {
+      try {
+        $k = $src.Height / 1080.0
+        $w = [int](150 * $k); $h = [int](40 * $k)
+        $x0 = [math]::Max(0, $ix - [int]($w / 2)); $y0 = [math]::Max(0, $iy + [int](24 * $k))
+        $w = [math]::Min($w, $src.Width - $x0); $h = [math]::Min($h, $src.Height - $y0)
+        if ($w -lt 4 -or $h -lt 4) { return $null }
+        $rect = New-Object Drawing.Rectangle $x0, $y0, $w, $h
+        $crop = $src.Clone($rect, $src.PixelFormat)
+        try {
+          $lines = [CU.OneOcr]::Recognize($crop)
+          $txt = (($lines | ForEach-Object { $_.Text }) -join ' ') -replace '\s', ''
+          if ($txt -match '(\d{1,3}(?:\.\d)?)米') {
+            return [double]$Matches[1]
+          }
+          # OneOCR ran cleanly on the raw crop without throwing -> skip legacy binarized Windows.Media.Ocr
+          return $null
+        } finally { $crop.Dispose() }
+      } catch { }
+    }
+    Initialize-WWOcr
+    if (-not $script:WWOcr) { return $null }
     $k = $src.Height / 1080.0
     # 從圓環下緣（半徑約 21）之下開始裁，避免環的弧線干擾 OCR
     $w = [int](150 * $k); $h = [int](40 * $k)
     $x0 = [math]::Max(0, $ix - [int]($w / 2)); $y0 = [math]::Max(0, $iy + [int](24 * $k))
     $w = [math]::Min($w, $src.Width - $x0); $h = [math]::Min($h, $src.Height - $y0)
+    if ($w -lt 4 -or $h -lt 4) { return $null }
     # 兩份二值圖：原樣 + 水平加粗 1 px。「1」筆畫只有 2 px 寬，OCR 常漏讀（「12米」→「2米」），
     # 漏讀只會讓數字變小，所以兩份都讀、取較大值。
     $f = 3
-    $imgs = @()
     foreach ($bold in 0, 1) {
       $out = New-Object Drawing.Bitmap ($w * $f + 40), ($h * $f + 40)
       $g = [Drawing.Graphics]::FromImage($out); $g.Clear([Drawing.Color]::White); $g.Dispose()
