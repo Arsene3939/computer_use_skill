@@ -68,7 +68,14 @@ function Enter-CUScriptSession(
       $script:CU_LastLeaseRenew = Get-Date
       if ($WindowQuery) {
         $qWin = $WindowQuery -replace "'", "''"
-        try { $null = & $RunnerPath -AgentId $AgentId -Display $Display -Batch "activate -Text '$qWin'" 2>&1 } catch {}
+        try {
+          $actOut = ((& $RunnerPath -AgentId $AgentId -Display $Display -Batch "activate -Text '$qWin'" 2>&1) -join "`n")
+          if ($actOut -like '*ABORTED_BY_USER*' -or ($RepoRoot -and (Test-CUAborted $RepoRoot))) {
+            throw 'ABORTED_BY_USER: emergency abort triggered during window handoff'
+          }
+        } catch {
+          if ($_.Exception.Message -like '*ABORTED_BY_USER*') { throw }
+        }
       }
       return $true
     }

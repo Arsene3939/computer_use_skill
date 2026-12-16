@@ -358,7 +358,7 @@ public static class UserPreempt {
         long now = NowMs();
         long rem = RemainingLockMsAt(now);
         if (rem <= 0) {
-          if (waited && DaemonScheduler.IsPreBatchOwnerThread()) {
+          if ((waited || DaemonScheduler.HasPendingPreemptResume()) && DaemonScheduler.IsPreBatchOwnerThread()) {
             DaemonScheduler.RefreshPreBatchUserContextOnResume();
           }
           return waited;
@@ -688,6 +688,7 @@ public static class DaemonScheduler {
   static int _restoredForPreemptEpisode = 0;
   static int _preBatchOwnerThreadId = -1;
   static long _physSeqAfterRestore = -1;
+  static long _contextEpisodeGen = 0;
   static bool _hasAgentCheckpoint = false;
   static bool _agentCheckpointHasPos = false;
   static IntPtr _agentCheckpointFg = IntPtr.Zero;
@@ -819,6 +820,10 @@ public static class DaemonScheduler {
 
   public static bool HasActivePreBatchContext { get { return _hasPreBatchContext; } }
 
+  public static bool HasPendingPreemptResume() {
+    return Volatile.Read(ref _restoredForPreemptEpisode) != 0;
+  }
+
   public static bool IsPreBatchOwnerThread() {
     lock (_ctxLock) {
       return _hasPreBatchContext && _preBatchOwnerThreadId == Thread.CurrentThread.ManagedThreadId;
@@ -833,6 +838,7 @@ public static class DaemonScheduler {
       _preBatchHasPhys = hasPrevPhys;
       _preBatchOwnerThreadId = Thread.CurrentThread.ManagedThreadId;
       _physSeqAfterRestore = -1;
+      Interlocked.Increment(ref _contextEpisodeGen);
       _hasAgentCheckpoint = false;
       _agentCheckpointHasPos = false;
       _agentCheckpointFg = IntPtr.Zero;
@@ -848,6 +854,7 @@ public static class DaemonScheduler {
       _hasPreBatchContext = false;
       _preBatchOwnerThreadId = -1;
       _physSeqAfterRestore = -1;
+      Interlocked.Increment(ref _contextEpisodeGen);
       _preBatchFg = IntPtr.Zero;
       _preBatchHasPhys = false;
       _hasAgentCheckpoint = false;
@@ -866,6 +873,7 @@ public static class DaemonScheduler {
     int agentX = 0, agentY = 0;
     lock (_ctxLock) {
       if (!_hasPreBatchContext || _preBatchOwnerThreadId != Thread.CurrentThread.ManagedThreadId) return;
+      Interlocked.Increment(ref _contextEpisodeGen);
       try {
         IntPtr fg = Native.GetForegroundWindow();
         if (fg != IntPtr.Zero) _preBatchFg = fg;
@@ -905,17 +913,23 @@ public static class DaemonScheduler {
 
   public static void SchedulePreemptContextRestore() {
     if (Interlocked.CompareExchange(ref _restoredForPreemptEpisode, 1, 0) != 0) return;
+    long expectedGen = Interlocked.Read(ref _contextEpisodeGen);
     ThreadPool.QueueUserWorkItem(delegate (object _) {
-      TryRestoreUserContextNow();
+      TryRestoreUserContextNow(expectedGen);
     });
   }
 
   public static bool TryRestoreUserContextNow() {
+    return TryRestoreUserContextNow(Interlocked.Read(ref _contextEpisodeGen));
+  }
+
+  public static bool TryRestoreUserContextNow(long expectedGen) {
+    if (!UserPreempt.IsPreempted() || UserPreempt.IsAborted) return false;
     IntPtr prevFg;
     int px, py;
     bool hasPhys;
     lock (_ctxLock) {
-      if (!_hasPreBatchContext) return false;
+      if (!_hasPreBatchContext || Interlocked.Read(ref _contextEpisodeGen) != expectedGen) return false;
       prevFg = _preBatchFg;
       px = _preBatchPhysX;
       py = _preBatchPhysY;
@@ -927,7 +941,11 @@ public static class DaemonScheduler {
     }
     Action cb = OnPreemptRestoreCallback;
     if (cb != null) {
-      lock (_ctxLock) { if (_hasPreBatchContext) _hasAgentCheckpoint = true; }
+      lock (_ctxLock) {
+        if (!_hasPreBatchContext || Interlocked.Read(ref _contextEpisodeGen) != expectedGen) return false;
+        _hasAgentCheckpoint = true;
+      }
+      if (!UserPreempt.IsPreempted() || UserPreempt.IsAborted) return false;
       try { cb(); } catch { }
       return true;
     }
@@ -941,14 +959,20 @@ public static class DaemonScheduler {
         dL[i] = disps[i].Bounds.Left; dT[i] = disps[i].Bounds.Top;
         dR[i] = disps[i].Bounds.Right; dB[i] = disps[i].Bounds.Bottom;
       }
+      if (!UserPreempt.IsPreempted() || UserPreempt.IsAborted || Interlocked.Read(ref _contextEpisodeGen) != expectedGen) return false;
       Native.POINT cur;
       bool gotCur = Native.GetCursorPos(out cur);
       IntPtr curFg = Native.GetForegroundWindow();
       bool restored = false;
       if (_restoreCursorEnabled && hasPhys && gotCur) {
         if (IsDifferentDisplay(cur.X, cur.Y, px, py, dL, dT, dR, dB)) {
+          if (!UserPreempt.IsPreempted() || UserPreempt.IsAborted || Interlocked.Read(ref _contextEpisodeGen) != expectedGen) return false;
           Native.RestoreCursorRaw(px, py);
-          lock (_ctxLock) { _physSeqAfterRestore = UserPreempt.PhysicalMouseSeq; }
+          lock (_ctxLock) {
+            if (_hasPreBatchContext && Interlocked.Read(ref _contextEpisodeGen) == expectedGen) {
+              _physSeqAfterRestore = UserPreempt.PhysicalMouseSeq;
+            }
+          }
           restored = true;
         }
       }
@@ -966,6 +990,7 @@ public static class DaemonScheduler {
               ay = (ar.Top + ar.Bottom) / 2;
             }
             if (IsDifferentDisplay(ax, ay, fcx, fcy, dL, dT, dR, dB)) {
+              if (!UserPreempt.IsPreempted() || UserPreempt.IsAborted || Interlocked.Read(ref _contextEpisodeGen) != expectedGen) return false;
               Native.ForceForegroundRaw(prevFg, false);
               restored = true;
             }
@@ -974,7 +999,7 @@ public static class DaemonScheduler {
       }
       if (restored) {
         lock (_ctxLock) {
-          if (_hasPreBatchContext) {
+          if (_hasPreBatchContext && Interlocked.Read(ref _contextEpisodeGen) == expectedGen) {
             _agentCheckpointFg = curFg;
             _agentCheckpointHasPos = gotCur;
             if (gotCur) { _agentCheckpointX = cur.X; _agentCheckpointY = cur.Y; }
@@ -1011,18 +1036,26 @@ public static class DaemonScheduler {
         dR[i] = disps[i].Bounds.Right; dB[i] = disps[i].Bounds.Bottom;
       }
       Native.POINT cur;
-      if (!Native.GetCursorPos(out cur)) return false;
+      bool gotCur = Native.GetCursorPos(out cur);
+      IntPtr curFg = Native.GetForegroundWindow();
       bool restored = false;
-      if (wantCursor && IsDifferentDisplay(cur.X, cur.Y, px, py, dL, dT, dR, dB)) {
+      if (wantCursor && gotCur && IsDifferentDisplay(cur.X, cur.Y, px, py, dL, dT, dR, dB)) {
         Native.RestoreCursorSilent(px, py);
         restored = true;
       }
-      if (wantFocus && Native.IsWindow(prevFg) && Native.IsWindowVisible(prevFg) && !Native.IsIconic(prevFg) && Native.GetForegroundWindow() != prevFg) {
+      if (wantFocus && curFg != prevFg && Native.IsWindow(prevFg) && Native.IsWindowVisible(prevFg) && !Native.IsIconic(prevFg)) {
         Native.RECT fr;
         if (Native.GetWindowRect(prevFg, out fr)) {
           int fcx = (fr.Left + fr.Right) / 2;
           int fcy = (fr.Top + fr.Bottom) / 2;
-          if (IsDifferentDisplay(cur.X, cur.Y, fcx, fcy, dL, dT, dR, dB)) {
+          int ax = gotCur ? cur.X : 0;
+          int ay = gotCur ? cur.Y : 0;
+          Native.RECT ar;
+          if (curFg != IntPtr.Zero && Native.GetWindowRect(curFg, out ar)) {
+            ax = (ar.Left + ar.Right) / 2;
+            ay = (ar.Top + ar.Bottom) / 2;
+          }
+          if (IsDifferentDisplay(ax, ay, fcx, fcy, dL, dT, dR, dB)) {
             Native.ForceForegroundRaw(prevFg, false);
             restored = true;
           }

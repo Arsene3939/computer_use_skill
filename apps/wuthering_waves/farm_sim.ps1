@@ -49,19 +49,28 @@ Write-Heartbeat 'startup' 'running'
 if (-not $AgentId) { $AgentId = 'ww_farm_' + $PID }
 $script:LeaseHeld = $false
 
-function Invoke-CU([string[]]$Batch) {
-  # 直接在本程序呼叫 client（每次 ~50 ms），並支援 daemon 重啟退避重試、Display Lease 續約與緊急中止偵測
+function Invoke-LeaseRenew {
+  if (-not $script:LeaseHeld) { return }
   try {
-    if ($script:LeaseHeld) {
-    try { Renew-CUScriptSession $runner $AgentId $Display 90 20 } catch {
-      if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
-      if ($_.Exception.Message -like '*DISPLAY_LEASE_CONFLICT*') { $script:LeaseHeld = $false; Exit-Script 5 'DISPLAY_LEASE_LOST' }
-    }
-  }
-    return (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $Display $AgentId)
+    Renew-CUScriptSession $runner $AgentId $Display 90 20
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
     if ($_.Exception.Message -like '*DISPLAY_LEASE_CONFLICT*') { $script:LeaseHeld = $false; Exit-Script 5 'DISPLAY_LEASE_LOST' }
+  }
+}
+
+function Invoke-CU([string[]]$Batch) {
+  # 直接在本程序呼叫 client（每次 ~50 ms），並支援 daemon 重啟退避重試、Display Lease 續約與緊急中止偵測
+  Invoke-LeaseRenew
+  try {
+    $res = (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $Display $AgentId)
+    if ($script:LeaseHeld -and $res -like '*DISPLAY_LEASE_DENIED*') {
+      $script:LeaseHeld = $false
+      Exit-Script 5 'DISPLAY_LEASE_LOST'
+    }
+    return $res
+  } catch {
+    if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
     return "ERROR: $($_.Exception.Message)"
   }
 }
@@ -80,7 +89,7 @@ function Exit-Script([int]$code, [string]$status) {
 }
 function Assert-Healthy {
   Write-Heartbeat $script:CurrentStep 'running'
-  if ($script:LeaseHeld) { Renew-CUScriptSession $runner $AgentId $Display 90 20 }
+  Invoke-LeaseRenew
   if (Test-CUAborted $script:RepoRoot) { Exit-Script 9 'ABORTED_BY_USER' }
   if (-not (Get-Process -Name $script:GameProc -ErrorAction SilentlyContinue)) { Exit-Script 3 'GAME_NOT_RUNNING' }
   if (((Get-Date) - $script:StartTime).TotalMinutes -gt $MaxTotalMinutes) { Exit-Script 5 "TOTAL_TIMEOUT (>$MaxTotalMinutes min)" }

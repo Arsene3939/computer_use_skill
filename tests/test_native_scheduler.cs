@@ -893,6 +893,57 @@ public class NativeSchedulerTestSuite {
       Assert(UserPreempt.PhysicalMouseSeq == 0, "ResetForTest should reset PhysicalMouseSeq to 0");
     });
 
+    // Scenario 63: User Lock expires during non-input step before owner calls WaitIfPreempted
+    RunScenario(63, "User Lock expiring before owner enters WaitIfPreempted still resumes checkpoint and resets episode flag", delegate () {
+      UserPreempt.ResetForTest();
+      DaemonScheduler.ResetForTest();
+      UserPreempt.LockDurationMs = 80;
+      int restoreCalls = 0;
+      int resumeCalls = 0;
+      DaemonScheduler.OnPreemptRestoreCallback = delegate () { Interlocked.Increment(ref restoreCalls); };
+      DaemonScheduler.OnAgentResumeRestoreCallback = delegate () { Interlocked.Increment(ref resumeCalls); };
+      try {
+        DaemonScheduler.SetPreBatchUserContext(new IntPtr(0x1234), 100, 100, true);
+        UserPreempt.TriggerPreempt("keyboard");
+        Thread.Sleep(140); // lock expires BEFORE owner calls WaitIfPreempted (simulates read-only wait/ocr step)
+        Assert(!UserPreempt.IsPreempted(), "User Lock should have expired");
+        Assert(Volatile.Read(ref restoreCalls) == 1, "restore should have fired once during lock");
+        Assert(DaemonScheduler.HasPendingPreemptResume(), "pending preempt resume flag should be set");
+
+        bool waited = UserPreempt.WaitIfPreempted(500);
+        Assert(!waited, "owner should not need to wait since lock already expired");
+        Assert(Volatile.Read(ref resumeCalls) == 1, "owner entering WaitIfPreempted must still run resume checkpoint");
+        Assert(!DaemonScheduler.HasPendingPreemptResume(), "pending preempt resume flag must be cleared after resume");
+
+        // Verify a second preempt episode in the same batch triggers restore again (not stuck at 1)
+        UserPreempt.TriggerPreempt("mouse");
+        Thread.Sleep(40);
+        Assert(Volatile.Read(ref restoreCalls) == 2, "second preempt episode in same batch must trigger restore again");
+      } finally {
+        DaemonScheduler.OnPreemptRestoreCallback = null;
+        DaemonScheduler.OnAgentResumeRestoreCallback = null;
+        DaemonScheduler.ClearPreBatchUserContext();
+      }
+    });
+
+    // Scenario 64: Delayed TryRestoreUserContextNow bails out if User Lock already expired
+    RunScenario(64, "Delayed TryRestoreUserContextNow bails out when User Lock already expired or aborted", delegate () {
+      UserPreempt.ResetForTest();
+      DaemonScheduler.ResetForTest();
+      int restoreCalls = 0;
+      DaemonScheduler.OnPreemptRestoreCallback = delegate () { Interlocked.Increment(ref restoreCalls); };
+      try {
+        DaemonScheduler.SetPreBatchUserContext(new IntPtr(0x1234), 100, 100, true);
+        Assert(!UserPreempt.IsPreempted(), "User Lock is not active");
+        bool ok = DaemonScheduler.TryRestoreUserContextNow();
+        Assert(!ok, "TryRestoreUserContextNow must return false when User Lock is not active");
+        Assert(Volatile.Read(ref restoreCalls) == 0, "restore callback must not fire after User Lock expired");
+      } finally {
+        DaemonScheduler.OnPreemptRestoreCallback = null;
+        DaemonScheduler.ClearPreBatchUserContext();
+      }
+    });
+
     Console.WriteLine(string.Format("\nSUMMARY: {0} passed, {1} failed (total {2})", _passed, _failed, _passed + _failed));
     return _failed == 0 ? 0 : 1;
   }
