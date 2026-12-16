@@ -52,7 +52,7 @@ function Strip-Spaces([string]$s) { return ($s -replace '\s+', '') }
 function Read-Tickets($r) {
   $rect = RectStr $r 0.82 0.05 0.16 0.11
   for ($a = 0; $a -lt 2; $a++) {
-    $out = Invoke-CU @("ocr -Rect '$rect' -Scale 2")
+    $out = Invoke-CU @("ocr -Rect '$rect'")
     $flat = Strip-Spaces $out
     if ($flat -match '(\d+)/12') { return [int]$Matches[1] }
     Start-Sleep -Milliseconds 400
@@ -62,7 +62,7 @@ function Read-Tickets($r) {
 
 function Read-Header($r) {
   $rect = RectStr $r 0.04 0.05 0.24 0.10
-  return Strip-Spaces (Invoke-CU @("ocr -Rect '$rect' -Scale 2"))
+  return Strip-Spaces (Invoke-CU @("ocr -Rect '$rect'"))
 }
 
 $emus = Get-EmuRects

@@ -45,7 +45,7 @@ TAB_DATE        = (0.2140, 0.9112)
 EXIT_HEARTLINK  = (0.9156, 0.1215)
 PINNED_SLOTS    = [(0.1208, 0.3738), (0.2185, 0.3738), (0.3073, 0.3738)]
 BTN_DATE        = (0.6714, 0.9003)
-BTN_SYNC_PAUSE  = (0.5968, 0.0249)
+BTN_SYNC_PAUSE  = (0.6252, 0.0249)
 MODAL_CHK_JP    = (0.4254, 0.6012)
 MODAL_CHK_TW    = (0.4352, 0.6012)
 MODAL_CONFIRM   = (0.5826, 0.7165)
@@ -116,10 +116,11 @@ def drag_rel(rc, fx1, fy1, fx2, fy2, wait_ms=700):
     run_cu(f"drag -X {x1} -Y {y1} -X2 {x2} -Y2 {y2}", f"wait -Ms {wait_ms}")
 
 
-def ocr_rel(rc, fx, fy, fw, fh, scale=2, lang=""):
+def ocr_rel(rc, fx, fy, fw, fh, scale=1, lang="", engine=""):
     rstr = rc.rect_str(fx, fy, fw, fh)
     lang_arg = f" -Lang {lang}" if lang else ""
-    out = run_cu(f"ocr -Rect '{rstr}' -Scale {scale}{lang_arg}")
+    eng_arg = f" -OcrEngine {engine}" if engine and engine != "auto" else ""
+    out = run_cu(f"ocr -Rect '{rstr}' -Scale {scale}{lang_arg}{eng_arg}")
     lines = []
     for m in re.finditer(r'"([^"]+)"\s*@\s*\((\d+),(\d+)\)', out):
         txt = re.sub(r"\s+", "", m.group(1))
@@ -238,8 +239,8 @@ def parse_extra_from_preference():
                 jp_list.append(jp_n)
         return tw_list[:2], jp_list[:2]
 
-    m_jp = re.search(r"日服指定[：:]\s*([^\r\n]+)", txt)
-    m_tw = re.search(r"台服指定[：:]\s*([^\r\n]+)", txt)
+    m_jp = re.search(r"日服(?:指定)?[：:]\s*([^\r\n]+)", txt)
+    m_tw = re.search(r"台服(?:指定)?[：:]\s*([^\r\n]+)", txt)
     if m_jp or m_tw:
         jp_names = split_names(m_jp.group(1))[0] if m_jp else []
         tw_names = split_names(m_tw.group(1))[0] if m_tw else []
@@ -253,7 +254,7 @@ def parse_extra_from_preference():
 
 # ---------------------------------------------------------------- game flow helpers
 def read_date_count(rc):
-    for txt, _, _ in ocr_rel(rc, 0.72, 0.87, 0.22, 0.10, scale=2):
+    for txt, _, _ in ocr_rel(rc, 0.72, 0.87, 0.22, 0.10, scale=1):
         m = re.search(r"(\d)/5", txt)
         if m:
             return int(m.group(1))
@@ -263,6 +264,13 @@ def read_date_count(rc):
 def read_gift_screen_levels(jp, tw):
     """Read bold affinity level numbers on the Gift selection screen for both servers."""
     def parse_lv(lines):
+        # Prefer explicit level prefix ('等級 26' / 'L27' / 'Lv.27') over stray digits like '增加2倍'
+        for txt, _, _ in lines:
+            m = re.search(r"(?:等級|Lv\.?|L)\s*(\d{1,2})", txt, re.IGNORECASE)
+            if m:
+                v = int(m.group(1))
+                if 1 <= v <= 60:
+                    return v
         for txt, _, _ in lines:
             m = re.search(r"(\d{1,2})", txt)
             if m:
@@ -271,14 +279,15 @@ def read_gift_screen_levels(jp, tw):
                     return v
         return None
 
-    tw_lv = parse_lv(ocr_rel(tw, 0.635, 0.240, 0.072, 0.068, scale=3))
-    jp_lv = parse_lv(ocr_rel(jp, 0.670, 0.240, 0.068, 0.068, scale=3))
+    # Tightened fy=0.258..0.308 excludes '增加2倍' line above; native scale=1 is cleanest for OneOCR/RapidOCR
+    tw_lv = parse_lv(ocr_rel(tw, 0.635, 0.258, 0.080, 0.050, scale=1))
+    jp_lv = parse_lv(ocr_rel(jp, 0.670, 0.258, 0.075, 0.050, scale=1, lang="ja"))
     return jp_lv, tw_lv
 
 
 def ensure_on_date_tab(jp, tw):
     """Open Heartlink -> Date tab if currently on Lobby."""
-    tw_hdr = "".join(t for t, _, _ in ocr_rel(tw, 0.03, 0.14, 0.20, 0.10, scale=2))
+    tw_hdr = "".join(t for t, _, _ in ocr_rel(tw, 0.03, 0.14, 0.20, 0.10, scale=1))
     if "邀約" in tw_hdr:
         return
     if "通訊" not in tw_hdr:
@@ -289,43 +298,101 @@ def ensure_on_date_tab(jp, tw):
 
 
 def scroll_phone_to_top(rc):
-    for _ in range(3):
-        drag_rel(rc, 0.2185, 0.30, 0.2185, 0.80, wait_ms=350)
+    """Scroll back to the very top of the phone character grid and let inertia settle."""
+    for _ in range(5):
+        drag_rel(rc, 0.2185, 0.28, 0.2185, 0.80, wait_ms=250)
+    run_cu("wait -Ms 550")
 
 
-# Common Windows ja-JP OCR lookalike normalizations (Kanji/small-kana -> Katakana)
+def scroll_phone_step(rc, fy1=0.72, fy2=0.46, steps=35, hold_ms=300, wait_ms=400):
+    """Slow short drag with endpoint hold to eliminate kinetic fling / overshoot (~1.25 rows/step)."""
+    x1, y1 = rc.pt(0.2185, fy1)
+    x2, y2 = rc.pt(0.2185, fy2)
+    run_cu(
+        f"path -Points '{x1},{y1};{x2},{y2}' -Steps {steps} -HoldAt 1 -HoldAction 'wait:{hold_ms}'",
+        f"wait -Ms {wait_ms}",
+    )
+
+
+# Small-kana -> full-size katakana + dash normalization (handles occasional ユ/ュ swaps in RapidOCR)
 _JA_NORM_TABLE = str.maketrans({
-    "工": "エ", "力": "カ", "口": "ロ", "二": "ニ", "夕": "タ", "へ": "ヘ", "べ": "ベ", "ペ": "ペ",
     "ァ": "ア", "ィ": "イ", "ゥ": "ウ", "ェ": "エ", "ォ": "オ",
     "ャ": "ヤ", "ュ": "ユ", "ョ": "ヨ", "ッ": "ツ",
+    "一": "ー", "（": "(", "）": ")",
 })
 
 
 def norm_name(s, lang=""):
     s = re.sub(r"\s+", "", s)
     if lang.startswith("ja"):
-        s = s.translate(_JA_NORM_TABLE).replace("一", "ー")
+        s = s.translate(_JA_NORM_TABLE)
     return s
 
 
-def find_by_ocr_on_emu(rc, name, lang="", max_scrolls=8):
+def _attach_jp_variant_tags(lines, rc):
+    """Merge a JP variant sub-tag like '(原点)' / '(聖夜)' / '(水着)' directly below a name in the same column."""
+    tag_max_dy = round(rc.h * 0.045)  # ~29px on 642h
+    col_tol = round(rc.w * 0.03)      # ~34px on 1126w
+    tags = [(t, x, y) for t, x, y in lines if re.match(r"^[（(][^）)]+[）)]$", t)]
+    merged = []
+    for txt, cx, cy in lines:
+        if re.match(r"^[（(][^）)]+[）)]$", txt):
+            continue
+        tag = ""
+        for tt, tx, ty in tags:
+            if abs(tx - cx) <= col_tol and 4 <= (ty - cy) <= tag_max_dy:
+                tag = tt
+                break
+        merged.append((txt + tag, txt, tag, cx, cy))
+    return merged
+
+
+def find_by_ocr_on_emu(rc, name, lang="", max_scrolls=14, engine="", scales=(1,), use_norm=True):
     """Scroll `rc`'s phone grid until OCR finds `name`; returns (click_x, click_y, name_cx, name_cy) or None."""
-    target = norm_name(name, lang)
-    scales = (2, 3) if lang.startswith("ja") else (2,)
+    target = norm_name(name, lang) if use_norm else re.sub(r"\s+", "", name)
+    want_tag = "(" in target or "（" in target
+    y_min = rc.t + round(rc.h * 0.30)
+    y_max = rc.t + round(rc.h * 0.855)
+    y_pinned_end = rc.t + round(rc.h * 0.45)
     scroll_phone_to_top(rc)
-    time.sleep(0.35)
+    prev_sig = None
     for step in range(max_scrolls):
+        page_sig = []
         for sc in scales:
-            lines = ocr_rel(rc, 0.055, 0.22, 0.31, 0.66, scale=sc, lang=lang)
-            for txt, cx, cy in lines:
-                if target in norm_name(txt, lang) and cy - round(rc.h * 0.10) >= rc.t + round(rc.h * 0.20):
-                    print(f"  OCR({lang or 'zh'}, s={sc}) found '{name}' (raw='{txt}') at ({cx},{cy}) on scroll {step}")
+            lines = ocr_rel(rc, 0.055, 0.22, 0.31, 0.66, scale=sc, lang=lang, engine=engine)
+            if sc == scales[0]:
+                page_sig = [t for t, _, y in lines if y_min <= y <= y_max]
+            entries = (
+                _attach_jp_variant_tags(lines, rc)
+                if lang.startswith("ja")
+                else [(t, t, "", x, y) for t, x, y in lines]
+            )
+            # Exact line match prevents '塵沙' matching '破曉塵沙' or '菈露' matching '聖夜菈露'.
+            # For JP: if target includes '(...)', match base+tag; otherwise match base name
+            # (skipping pinned row-1 tagged alts like 'セイナ(原点)' while still matching 'ウィロー(水着)').
+            for full_txt, raw_txt, tag, cx, cy in entries:
+                if not (y_min <= cy <= y_max):
+                    continue
+                if want_tag:
+                    cand = norm_name(full_txt, lang) if use_norm else re.sub(r"\s+", "", full_txt)
+                    matched = (cand == target)
+                else:
+                    if tag and step == 0 and cy < y_pinned_end:
+                        continue
+                    cand = norm_name(raw_txt, lang) if use_norm else re.sub(r"\s+", "", raw_txt)
+                    matched = (cand == target)
+                if matched:
+                    print(f"  OCR({engine or 'auto'}/{lang or 'zh'}, s={sc}) found '{name}' (raw='{full_txt}') at ({cx},{cy}) on scroll {step}")
                     return (cx, cy - round(rc.h * 0.05), cx, cy)
-        drag_rel(rc, 0.2185, 0.74, 0.2185, 0.38, wait_ms=480)
+        sig = tuple(page_sig)
+        if prev_sig is not None and sig == prev_sig:
+            break
+        prev_sig = sig
+        scroll_phone_step(rc)
     return None
 
 
-def find_and_select_extra(tw_name, jp_name, jp, tw, tmp_img, use_ja_ocr=False, max_scrolls=8):
+def find_and_select_extra(tw_name, jp_name, jp, tw, tmp_img, use_ja_ocr=False, max_scrolls=14):
     """Select `jp_name` on JP and `tw_name` on TW (can be different characters when ja OCR is installed!)."""
     # Mode A: Japanese OCR available + JP name given -> independent OCR lookup on JP & TW
     if use_ja_ocr and jp_name:
@@ -355,21 +422,32 @@ def find_and_select_extra(tw_name, jp_name, jp, tw, tmp_img, use_ja_ocr=False, m
     scroll_phone_to_top(jp)  # synced scroll brings both TW and JP to top
     time.sleep(0.4)
 
+    target_tw = norm_name(tw_name, "")
+    y_min = tw.t + round(tw.h * 0.28)
+    y_max = tw.t + round(tw.h * 0.855)
     tw_pt = None
     avatar_tpl = None
+    prev_sig = None
     for step in range(max_scrolls):
-        lines = ocr_rel(tw, 0.055, 0.22, 0.31, 0.66, scale=2)
+        lines = ocr_rel(tw, 0.055, 0.22, 0.31, 0.66, scale=1)
+        page_sig = [t for t, _, y in lines if y_min <= y <= y_max]
         for txt, cx, cy in lines:
-            if tw_name in txt:
+            if not (y_min <= cy <= y_max):
+                continue
+            if norm_name(txt, "") == target_tw:
                 img = grab_screen(tmp_img)
                 if cy - round(tw.h * 0.10) >= tw.t + round(tw.h * 0.20):
                     avatar_tpl = crop_inner_avatar(img, tw, cx, cy)
                     tw_pt = (cx, cy - round(tw.h * 0.05))
-                    print(f"  TW found '{tw_name}' at ({cx},{cy}) on scroll {step}")
+                    print(f"  TW found '{tw_name}' (raw='{txt}') at ({cx},{cy}) on scroll {step}")
                     break
         if tw_pt and avatar_tpl is not None:
             break
-        drag_rel(jp, 0.2185, 0.74, 0.2185, 0.38, wait_ms=500)
+        sig = tuple(page_sig)
+        if prev_sig is not None and sig == prev_sig:
+            break
+        prev_sig = sig
+        scroll_phone_step(jp)
 
     if not tw_pt or avatar_tpl is None:
         print(f"  [WARN] Could not find '{tw_name}' on TW!")
@@ -394,7 +472,7 @@ def find_and_select_extra(tw_name, jp_name, jp, tw, tmp_img, use_ja_ocr=False, m
                 if score >= 0.80:
                     print(f"  JP matched '{tw_name}' score={score:.3f} at ({jx},{jy}) on scroll {step}")
                     break
-                drag_rel(jp, 0.2185, 0.74, 0.2185, 0.38, wait_ms=450)
+                scroll_phone_step(jp)
             else:
                 print(f"  [WARN] JP best match for '{tw_name}' was only {best[0]:.3f} -> aborting select")
                 return False
@@ -430,7 +508,7 @@ def run_selected_date(label, jp, tw, tmp_img, with_gift=True):
     click_rel(jp, *BTN_DATE, wait_ms=1300)
 
     # 1. Handle first-time confirmation modal if present (different checkbox X on JP vs TW)
-    tw_modal = "".join(t for t, _, _ in ocr_rel(tw, 0.18, 0.20, 0.30, 0.12, scale=2))
+    tw_modal = "".join(t for t, _, _ in ocr_rel(tw, 0.18, 0.20, 0.30, 0.12, scale=1))
     if "開始邀約" in tw_modal:
         print("  confirm modal -> checking 'don't show today' separately on JP & TW")
         click_rel(jp, *BTN_SYNC_PAUSE, wait_ms=250)
@@ -450,8 +528,8 @@ def run_selected_date(label, jp, tw, tmp_img, with_gift=True):
     t0 = time.time()
     reached = False
     while time.time() - t0 < 25:
-        tw_p = "".join(t for t, _, _ in ocr_rel(tw, 0.55, 0.64, 0.35, 0.30, scale=2))
-        jp_p = "".join(t for t, _, _ in ocr_rel(jp, 0.55, 0.64, 0.35, 0.30, scale=2))
+        tw_p = "".join(t for t, _, _ in ocr_rel(tw, 0.55, 0.64, 0.35, 0.30, scale=1))
+        jp_p = "".join(t for t, _, _ in ocr_rel(jp, 0.55, 0.64, 0.35, 0.30, scale=1, lang="ja"))
         if ("贈送" in tw_p or "離開" in tw_p) and ("退出" in jp_p):
             reached = True
             break
@@ -482,7 +560,7 @@ def run_selected_date(label, jp, tw, tmp_img, with_gift=True):
     # 4. Dismiss return gift + affinity-up / level-up splashes until BOTH are back on Date list
     for _ in range(8):
         click_rel(jp, *BLANK_TAP, wait_ms=1800)
-        tw_hdr = "".join(t for t, _, _ in ocr_rel(tw, 0.03, 0.14, 0.20, 0.10, scale=2))
+        tw_hdr = "".join(t for t, _, _ in ocr_rel(tw, 0.03, 0.14, 0.20, 0.10, scale=1))
         jp_cnt = read_date_count(jp)
         if "邀約" in tw_hdr and jp_cnt >= 0:
             print(f"  returned to Date list (JP count={jp_cnt}/5)")
@@ -529,9 +607,9 @@ def run_offline_test():
     tw_p, jp_p = parse_extra_from_preference()
     print(f"  parsed from preference.md: TW={tw_p}, JP={jp_p}")
     assert len(tw_p) == 2 and len(jp_p) == 2, f"Expected 2 TW & 2 JP characters, got TW={tw_p}, JP={jp_p}"
-    assert norm_name("エリー", "ja") in norm_name("工リー", "ja")
+    assert norm_name("フユカ", "ja") == norm_name("フュカ", "ja")
     assert norm_name("エレノア", "ja") in norm_name("エレノアーー", "ja")
-    assert norm_name("ウィロー", "ja") in norm_name("ウイロー", "ja")
+    assert norm_name("ウィロー", "ja") == norm_name("ウイロー", "ja")
     print("  JA lookalike normalization PASSED")
 
     print("\nALL OFFLINE TESTS PASSED!")

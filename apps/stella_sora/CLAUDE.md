@@ -39,11 +39,11 @@
 
 ## 自動化腳本
 - **`launch.py`**：雙開模擬器、排版、開同步器、進遊戲直到兩服皆抵達大廳。
-- **`run_dates.py`**（需使用桌面 venv `Desktop\tools\game\.venv\Scripts\python.exe`）：全自動完成心鏈邀約 5/5（置頂 3 名＋2 名指定角色，自動從 `local\preference.md` 讀取，支援兩服共用或分開指定 `日服指定：...`／`台服指定：...`，或用 `--extra-jp`／`--extra-tw` 覆寫）。
-  - 若系統已安裝日文 Windows OCR（`Language.OCR~~~ja-JP~0.0.1.0`），會直接以 `ocr -Lang ja` 與 `ocr`（繁中）**各自獨立**在日服與台服尋人，即使兩服指定不同角色也能同時跑完；若尚未安裝日文 OCR，則自動降級為「台服繁中 OCR 定位 → 裁切頭像內圈 → OpenCV 跨服比對日服頭像」。
-  - **已知問題**：指定角色階段曾兩名都回 `availability mismatch JP=True TW=False -> skipping`（台服沒選到目標角色），只完成 3/5；台服送禮頁等級 OCR 也常讀成 `None`（請用截圖確認等級）。
-    手動補救：主控按 `⏸` 暫停 → 主控拖曳手機格線＋`ocr -Lang ja` 找人點選 → 再按 `⏸` 恢復 → 點從屬標題列啟用後拖曳台服格線，**拖曳後等 ≥1.8 s（清單有慣性，太早 OCR 座標會偏一列）** 再 OCR 點選 → 截圖確認兩服選對人、按鈕為青綠 → 以 `import run_dates` 呼叫 `run_selected_date(label, jp, tw, tmp)` 跑單次約會。若逾時沒到送禮選項，主控點右上 `⏭` 後再接送禮。約會後該角色在清單中的位置會變動，需重新 OCR。
-  - 自動處理第 1 次「今日不再提醒」兩服勾選框 X 偏移、以 HSV 偵測兩服皆為金色的第一格禮物（絕不誤選紫禮）、讀取送禮頁好感等級並在達 Lv ≥ 30 時輸出 `REMINDER_LV30` 提醒、自動等到兩服（含其中一服剛升等）都回到邀約頁再進下一位。支援 `--offline-test` 用截圖做離線單元驗證。
+- **`run_dates.py`**（需使用桌面 venv `Desktop\tools\game\.venv\Scripts\python.exe` 或本機 `.venv\Scripts\python.exe`）：全自動完成心鏈邀約 5/5（置頂 3 名＋2 名指定角色，自動從 `local\preference.md` 讀取，支援 `台服：...`／`日服：...` 與 `台服指定：...`／`日服指定：...`，或用 `--extra-jp`／`--extra-tw` 覆寫）。
+  - 使用新版 OneOCR → RapidOCR（PP-OCRv6 中／日多語）原生 `Scale=1` 各自獨立在日服與台服尋人；捲動改採慢速短距＋終點按住停頓（`path -Steps 35 -HoldAt 1 -HoldAction 'wait:300'`）消除慣性飛捲，並使用精確名稱比對（避免 `塵沙` 誤中 `破曉塵沙`、`菈露` 誤中 `聖夜菈露`）與日服副標處理（`ウィロー` 可命中 `ウィロー(水着)`）。
+  - **非破壞性尋人測試**：`test_date_search.py`（`--dump-roster`／`--verify --engines oneocr,rapidocr`）沿用 `run_dates.find_by_ocr_on_emu`，絕不點擊「邀約 / デート」鈕並核對前後 `N/5` 未變動，且以右側詳情面板角色名稱驗證實際選中目標。
+  - **雷電 9.5.48 標題列座標**：同步器 `⏸` 為 `fx=0.6252`、`⏹` 為 `fx=0.6554`（舊版 `0.5968`/`0.6270` 已偏左約 32 px，已於 `run_dates.py` 與 `daily_helper.ps1` 更新）。
+  - 自動處理第 1 次「今日不再提醒」兩服勾選框 X 偏移、以 HSV 偵測兩服皆為金色的第一格禮物（絕不誤選紫禮）、以 `Scale=1` 與精準裁切（避開「增加 2 倍」文字）讀取送禮頁好感等級並在達 Lv ≥ 30 時輸出 `REMINDER_LV30` 提醒、自動等到兩服（含其中一服剛升等）都回到邀約頁再進下一位。支援 `--offline-test` 用截圖做離線單元驗證。
 - **`daily_helper.ps1`**：以動態視窗比例座標＋TW/JP OCR 加速日常固定步驟（前提：同步器已開啟）：
   - `-Step pre_stamina`：依序執行 `commissions`（委託）→ `procurement`（採購）→ `friends`（好友）。
     - **腳本是盲點，跑完務必截圖確認**：曾在委託時台服多跳「獲得道具」（無「跳過」對話，未被偵測），兩服分歧後後續步驟全部點空。

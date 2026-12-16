@@ -53,7 +53,7 @@ function Click-Rel($r, [double]$fx, [double]$fy, [int]$waitMs = 600) {
   $p = Pt $r $fx $fy
   $null = Invoke-CU @("click -X $($p[0]) -Y $($p[1])", "wait -Ms $waitMs")
 }
-function Ocr-Rel($r, [double]$fx, [double]$fy, [double]$fw, [double]$fh, [int]$scale = 2) {
+function Ocr-Rel($r, [double]$fx, [double]$fy, [double]$fw, [double]$fh, [int]$scale = 1) {
   $rect = RectStr $r $fx $fy $fw $fh
   return Strip-Spaces (Invoke-CU @("ocr -Rect '$rect' -Scale $scale"))
 }
@@ -84,10 +84,10 @@ function Do-Commissions {
     $jpDlg = Ocr-Rel $jp 0.01 0.04 0.12 0.08
     if ($jpDlg -match 'スキップ|SKIP') {
       Write-Host "  JP bonus dialogue -> pause sync & skip"
-      Click-Rel $jp 0.5968 0.0249 250
+      Click-Rel $jp 0.6252 0.0249 250
       Click-Rel $jp 0.0533 0.0623 1000
       Click-Rel $jp 0.4494 0.9034 800
-      Click-Rel $jp 0.5968 0.0249 250
+      Click-Rel $jp 0.6252 0.0249 250
     }
     $twDone = Ocr-Rel $tw 0.20 0.12 0.45 0.12
     if ($twDone -match '委託完成') { break }
@@ -177,9 +177,9 @@ function Do-OneDate {
   $twModal = Ocr-Rel $tw 0.12 0.20 0.25 0.10
   if ($twModal -match '開始邀約') {
     Write-Host "  confirm modal detected -> checking 'don't show today' on both"
-    Click-Rel $jp 0.5968 0.0249 250   # pause sync
+    Click-Rel $jp 0.6252 0.0249 250   # pause sync
     Click-Rel $jp 0.4254 0.6012 250   # JP checkbox
-    Click-Rel $jp 0.5968 0.0249 250   # resume sync
+    Click-Rel $jp 0.6252 0.0249 250   # resume sync
     Click-Rel $tw 0.4352 0.6012 250   # TW checkbox (slave, no sync)
     $null = Invoke-CU @("click -X $($jpTitle[0]) -Y $($jpTitle[1])", "wait -Ms 250")
     Click-Rel $jp 0.5826 0.7165 2200  # 確認
@@ -210,7 +210,7 @@ function Do-OneDate {
 
 function Do-CloseEmus {
   Write-Host "[step] close_emus"
-  Click-Rel $jp 0.6270 0.0249 300   # stop sync
+  Click-Rel $jp 0.6554 0.0249 300   # stop sync
   Click-Rel $jp 0.9556 0.0249 900   # close JP
   Click-Rel $jp 0.5604 0.5530 1500  # confirm JP close
   Click-Rel $tw 0.9556 0.0249 900   # close TW

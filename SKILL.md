@@ -47,7 +47,8 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
 | snapshot | `[-Window t] [-IncludeText] [-NoAnnotate]` | UIA element list, labels saved to `state\snapshot.json` |
 | find | `-Name n [-Window t] [-ControlType c]` | exact > prefix > contains |
 | screenshot | `[-Out f] [-NoGrid] [-Rect r] [-Scale 0.5] [-Jpeg]` | grid in global coords, green cross = cursor |
-| ocr | `[-Text q] [-Rect r] [-Scale 2] [-Lang ja]` | lines (or matches of q) with global centers; `-Lang` picks an installed Windows OCR language |
+| ocr | `[-Text q] [-Rect r] [-Scale 1] [-Lang ja] [-OcrEngine auto\|oneocr\|rapidocr\|windows_ocr]` | lines (or matches of q) with global centers (OneOCR -> RapidOCR -> Windows.Media.Ocr) |
+| ocr_status | | prints active OCR engine & fallback reason JSON (also saved to `state\ocr_status.json`) |
 | click_text | `-Text q [-Index n] [-Rect r] [-Timeout s] [-Lang ja]` | OCR-polls until q appears, clicks it |
 | click / double_click / right_click / move | `-Label n` \| `-Name n [-Window t]` \| `-X -Y` | |
 | move_rel | `-X dx -Y dy [-Steps 10]` | relative mouse move (`SendInput` without `ABSOLUTE`), for 3D game cameras |
@@ -70,8 +71,10 @@ log in `state\daemon.log`.
 ## Rules of thumb
 - Coordinates are **global** physical pixels; use grid labels / element list / OCR centers, not pixels of a scaled image.
 - `-Text`/`-Window` match **substrings** - pass the full window title, or you may hit the terminal.
-- OCR: matching ignores spaces/case (CJK comes back as "開 始"); ~0.5 s full screen, ~0.15 s with `-Rect`;
-  small text is weak -> `-Rect` + `-Scale 2`. Language = installed Windows OCR language.
+- OCR: 3-tier local pipeline (**OneOCR** -> **RapidOCR** -> **Windows.Media.Ocr**). Matching ignores spaces/case;
+  on fallback, stderr logs `[OCR FALLBACK]` and `state\ocr_status.json` records `engine`/`fallback`/`reason`.
+  RapidOCR auto-discovers `$env:CU_PYTHON` / `.venv\Scripts\python.exe` before PATH `python`; prefer native `-Scale 1`
+  for OneOCR/RapidOCR (upscaling `-Scale 2/3` is unnecessary and slows RapidOCR).
 - Canvas / game content is pixels, invisible to UIA - use OCR or a screenshot.
 - **A screenshot is how you judge state.** Do not script a fixed sequence of clicks; look, decide, act.
   OCR text is for locating a target you already saw, not for telling what screen you are on (mid-animation
