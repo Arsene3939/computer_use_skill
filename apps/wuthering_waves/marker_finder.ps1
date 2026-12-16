@@ -151,6 +151,9 @@ function Read-MarkerDistance([string]$png, [int]$ix, [int]$iy) {
           $src.Dispose()
           return [double]$Matches[1]
         }
+        # OneOCR ran cleanly on the raw crop without throwing -> skip legacy binarized Windows.Media.Ocr
+        $src.Dispose()
+        return $null
       } finally { $crop.Dispose() }
     } catch { }
   }

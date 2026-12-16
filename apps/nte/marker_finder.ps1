@@ -143,6 +143,10 @@ function Read-NteDistance([string]$png, [int]$ix, [int]$iy) {
             if ($v -ge 1 -and $v -le 60) { $src.Dispose(); return [double]$v }
           }
         }
+        # OneOCR ran cleanly on the raw crop and found no valid distance text -> do NOT waste
+        # 10 legacy binarized Windows.Media.Ocr passes (offline test on 30 navdbg frames: 0/24 recovery).
+        $src.Dispose()
+        return $null
       } finally { $crop.Dispose() }
     } catch { }
   }
