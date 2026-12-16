@@ -88,6 +88,7 @@ public static class UserPreempt {
   static int _mouseMoveThresholdPx = DefaultMouseMoveThresholdPx;
   static long _preemptUntilMs = 0;
   static long _preemptCount = 0;
+  static int _waitingCount = 0;
   static long _lastTriggerMs = 0;
   static volatile string _lastSource = "";
   static volatile bool _enabled = true;
@@ -142,6 +143,7 @@ public static class UserPreempt {
   }
   public static bool HookInstalled { get { return _hookInstalled; } }
   public static long PreemptCount { get { return Interlocked.Read(ref _preemptCount); } }
+  public static int WaitingCount { get { return Volatile.Read(ref _waitingCount); } }
   public static string LastSource { get { return _lastSource; } }
   public static long LastTriggerMs { get { return Interlocked.Read(ref _lastTriggerMs); } }
 
@@ -287,6 +289,7 @@ public static class UserPreempt {
   public static void ResetForTest() {
     Interlocked.Exchange(ref _preemptUntilMs, 0);
     Interlocked.Exchange(ref _preemptCount, 0);
+    Volatile.Write(ref _waitingCount, 0);
     Interlocked.Exchange(ref _lastTriggerMs, 0);
     Interlocked.Exchange(ref _hasLastMouse, 0);
     Interlocked.Exchange(ref _lastMouseX, 0);
@@ -341,23 +344,32 @@ public static class UserPreempt {
     long start = NowMs();
     long lastBeat = start;
     bool waited = false;
-    while (true) {
-      ThrowIfAborted();
-      long now = NowMs();
-      long rem = RemainingLockMsAt(now);
-      if (rem <= 0) return waited;
-      waited = true;
-      if (onHeartbeat != null && heartbeatIntervalMs > 0 && (now - lastBeat) >= heartbeatIntervalMs) {
-        lastBeat = now;
-        try { onHeartbeat(); } catch { }
+    bool counted = false;
+    try {
+      while (true) {
+        ThrowIfAborted();
+        long now = NowMs();
+        long rem = RemainingLockMsAt(now);
+        if (rem <= 0) return waited;
+        if (!counted) {
+          Interlocked.Increment(ref _waitingCount);
+          counted = true;
+        }
+        waited = true;
+        if (onHeartbeat != null && heartbeatIntervalMs > 0 && (now - lastBeat) >= heartbeatIntervalMs) {
+          lastBeat = now;
+          try { onHeartbeat(); } catch { }
+        }
+        int sleepMs = (int)Math.Min(50L, rem);
+        if (maxWaitMs >= 0) {
+          long left = maxWaitMs - (now - start);
+          if (left <= 0) return waited;
+          if (sleepMs > left) sleepMs = (int)left;
+        }
+        Thread.Sleep(Math.Max(1, sleepMs));
       }
-      int sleepMs = (int)Math.Min(50L, rem);
-      if (maxWaitMs >= 0) {
-        long left = maxWaitMs - (now - start);
-        if (left <= 0) return waited;
-        if (sleepMs > left) sleepMs = (int)left;
-      }
-      Thread.Sleep(Math.Max(1, sleepMs));
+    } finally {
+      if (counted) Interlocked.Decrement(ref _waitingCount);
     }
   }
 
@@ -517,9 +529,9 @@ public static class StatusHud {
   public static bool IsRunning { get { return _running; } }
   public static bool IsVisible { get { return _visible; } }
 
-  // Show HUD only when an agent task is actively executing or after an emergency abort (hidden when daemon is idle).
+  // Show HUD only when an agent task is active/queued or after an emergency abort (hidden when daemon is idle).
   public static bool ShouldBeVisible() {
-    return UserPreempt.IsAborted || DaemonScheduler.ActiveTaskWorkers > 0;
+    return UserPreempt.IsAborted || DaemonScheduler.PendingTaskCount() > 0;
   }
 
   public static string CurrentLabel(out uint bgColorRef) {
@@ -529,6 +541,11 @@ public static class StatusHud {
     }
     long rem = UserPreempt.RemainingLockMs();
     if (rem > 0) {
+      int pending = DaemonScheduler.PendingTaskCount();
+      if (pending > 0) {
+        bgColorRef = 0x000055E6; // Vivid amber-orange (BGR) when batches are waiting for user lock
+        return string.Format("USER LOCK {0:0.0}s | {1} QUEUED", rem / 1000.0, pending);
+      }
       bgColorRef = 0x001673F9; // Orange (BGR)
       return string.Format("USER LOCK {0:0.0}s", rem / 1000.0);
     }
@@ -673,6 +690,12 @@ public static class DaemonScheduler {
   }
 
   public static int ActiveTaskWorkers { get { return Volatile.Read(ref _activeTaskWorkers); } }
+  public static int QueuedInputCount { get { lock (_sync) { return _waitQueue.Count; } } }
+  public static int PendingTaskCount() {
+    int tasks = Volatile.Read(ref _activeTaskWorkers);
+    int waiting = UserPreempt.WaitingCount + QueuedInputCount;
+    return tasks >= waiting ? tasks : waiting;
+  }
   public static int IncrementActiveTaskWorkers() { return Interlocked.Increment(ref _activeTaskWorkers); }
   public static int DecrementActiveTaskWorkers() {
     while (true) {

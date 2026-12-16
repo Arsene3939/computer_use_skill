@@ -717,6 +717,42 @@ public class NativeSchedulerTestSuite {
       Assert(UserPreempt.RemainingLockMsAt(1900) == 0, "released cleanly at t=1900");
     });
 
+    RunScenario(56, "StatusHud shows distinct 'USER LOCK ... | N QUEUED' label & color when user holds lock with pending batches", delegate () {
+      UserPreempt.LockDurationMs = 2000;
+      UserPreempt.TriggerPreempt("mouse");
+      uint colNoPending;
+      string lblNoPending = StatusHud.CurrentLabel(out colNoPending);
+      Assert(lblNoPending.IndexOf("USER LOCK") >= 0 && lblNoPending.IndexOf("QUEUED") < 0, "no QUEUED when idle: " + lblNoPending);
+      Assert(!StatusHud.ShouldBeVisible(), "HUD stays hidden when no tasks are pending");
+
+      // Start a thread waiting on WaitIfPreempted (simulating a paused batch)
+      var t1 = new Thread(delegate () {
+        try { UserPreempt.WaitIfPreempted(2500); } catch (OperationCanceledException) { }
+      });
+      t1.Start();
+      Thread.Sleep(80);
+      uint colQueued;
+      string lblQueued = StatusHud.CurrentLabel(out colQueued);
+      Assert(StatusHud.ShouldBeVisible(), "HUD must be visible while batch is waiting on user lock");
+      Assert(lblQueued.IndexOf("USER LOCK") >= 0 && lblQueued.IndexOf("1 QUEUED") >= 0, "expected '1 QUEUED', got: " + lblQueued);
+      Assert(colQueued != colNoPending, "queued lock color should differ from bare lock color");
+
+      // Add a second active task worker -> should show 2 QUEUED
+      DaemonScheduler.IncrementActiveTaskWorkers();
+      DaemonScheduler.IncrementActiveTaskWorkers();
+      uint col2;
+      string lbl2 = StatusHud.CurrentLabel(out col2);
+      Assert(lbl2.IndexOf("2 QUEUED") >= 0, "expected '2 QUEUED', got: " + lbl2);
+
+      // Clean up
+      UserPreempt.TriggerAbort("cleanup");
+      t1.Join(1000);
+      UserPreempt.ClearAbort();
+      DaemonScheduler.DecrementActiveTaskWorkers();
+      DaemonScheduler.DecrementActiveTaskWorkers();
+      Assert(UserPreempt.WaitingCount == 0, "WaitingCount must return to 0 after exit");
+    });
+
     Console.WriteLine(string.Format("\nSUMMARY: {0} passed, {1} failed (total {2})", _passed, _failed, _passed + _failed));
     return _failed == 0 ? 0 : 1;
   }
