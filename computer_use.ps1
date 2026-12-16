@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Local "computer use" toolkit for Windows - no external dependencies (PowerShell 5.1 + .NET + Win32).
   Eyes  : screenshot (grid) / snapshot (UI Automation element list + numbered Set-of-Mark boxes)
@@ -27,7 +27,7 @@ param(
   [Parameter(Position = 0, Mandatory = $true)]
   [ValidateSet('screenshot', 'snapshot', 'find', 'screen_size', 'cursor_position', 'move', 'move_rel', 'click', 'right_click',
     'double_click', 'drag', 'path', 'circle', 'type', 'key', 'key_hold', 'scroll', 'wait', 'wait_for', 'activate', 'launch',
-    'windows', 'clipboard', 'ocr', 'click_text', 'wait_change', 'wait_stable', 'pixel', 'wait_pixel')]
+    'windows', 'clipboard', 'ocr', 'click_text', 'wait_change', 'wait_stable', 'pixel', 'wait_pixel', 'exec')]
   [string]$Action,
   [int]$X = -999999, [int]$Y = -999999, [int]$X2, [int]$Y2,   # global coords (may be negative on multi-monitor)
   [int]$Label = 0,
@@ -59,6 +59,8 @@ param(
   [double]$Scale = 1,
   # ocr / click_text / wait_for(ocr): Windows OCR language tag prefix (e.g. 'ja', 'zh-Hant'); empty = user profile default
   [string]$Lang,
+  # ocr: read an image FILE instead of the screen (-Rect = x,y,w,h in image pixels; output coords in image pixels)
+  [string]$Image,
   [switch]$Jpeg,
   # click_text: which match to use (1 = first, top-to-bottom)
   [int]$Index = 1,
@@ -323,7 +325,15 @@ function Wait-WinRT($op, [type]$t) {
 # OCR the capture area -> lines: Text, Norm (no whitespace, lower-case), Words (Norm text + GLOBAL rect)
 function Get-OcrLines {
   $eng = Initialize-Ocr $Lang
-  $bmp = Get-ScreenBitmap $cap
+  if ($Image) {
+    $raw = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Image).Path)
+    $src = [System.Drawing.Bitmap]::FromStream((New-Object IO.MemoryStream(, $raw)))
+    if ($Rect) { $p = $Rect -split ','; $cap = [pscustomobject]@{ L = [int]$p[0]; T = [int]$p[1]; W = [int]$p[2]; H = [int]$p[3] } }
+    else { $cap = [pscustomobject]@{ L = 0; T = 0; W = $src.Width; H = $src.Height } }
+    $bmp = $src.Clone((New-Object System.Drawing.Rectangle($cap.L, $cap.T, $cap.W, $cap.H)), [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    $src.Dispose()
+  }
+  else { $bmp = Get-ScreenBitmap $cap }
   $f = if ($Scale -gt 1) { $Scale } else { 1 }
   if ($f -ne 1) { $big = Resize-Bitmap $bmp $f; $bmp.Dispose(); $bmp = $big }
   $ms = New-Object IO.MemoryStream
@@ -488,6 +498,27 @@ switch ($Action) {
     [CU.Native]::Wheel($Amount)
   }
   'wait' { Start-Sleep -Milliseconds $Ms }
+
+  'exec' {
+    # Run a console command line in THIS session (via the daemon: Session 1) and print its output.
+    # For tools that only see the interactive desktop (e.g. LDPlayer ldconsole / ld.exe). -Timeout in seconds.
+    if (-not $Text) { throw 'exec needs -Text "<command line>"' }
+    # Output goes to a temp file, not pipes: tools like ld.exe leave child processes that inherit and hold
+    # the pipe handles open, so ReadToEnd would never return.
+    $tmp = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'cu_exec_' + [Guid]::NewGuid().ToString('N') + '.txt')
+    $psi = New-Object Diagnostics.ProcessStartInfo 'cmd.exe', ('/d /s /c "' + $Text + ' > "' + $tmp + '" 2>&1"')
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    if (-not $p.WaitForExit([int]($Timeout * 1000))) { try { $p.Kill() } catch {}; throw "exec timeout after $Timeout s" }
+    $o = ''
+    try {
+      $fs = New-Object IO.FileStream($tmp, 'Open', 'Read', 'ReadWrite,Delete')
+      $o = (New-Object IO.StreamReader($fs, [Text.Encoding]::Default)).ReadToEnd().TrimEnd(); $fs.Dispose()
+      Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
+    } catch {}
+    if ($o) { Write-Output $o }
+    Write-Output "exit=$($p.ExitCode)"
+  }
 
   'wait_for' {
     # Poll UI Automation instead of taking repeated screenshots (Windows-MCP WaitFor idea)

@@ -24,6 +24,7 @@ $runner = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'run
 $rng = [System.Random]::new()
 $script:StartTime = Get-Date
 $script:GameProc = 'HTGame'
+$script:LastStamina = -1   # 上一輪領獎後讀到的剩餘本性像素（-1 = 未知）
 
 function Invoke-CU([string[]]$Batch) {
   # 直接在本程序呼叫 client（每次 ~50 ms）；另開 powershell.exe 每次 ~1.2 s，戰鬥段之間會明顯停頓
@@ -373,7 +374,19 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
   if ($OpenOnly) { Exit-Script 0 'OPENED (OpenOnly, not claimed)' }
 
   # Prefer Double Claim (80 stamina) at (1264, 700), fallback to Single Claim (40) at (780, 700)
-  $claimOut = Invoke-CU @("click -X 1264 -Y 700", "wait -Ms 1500", "ocr -Rect '1050,800,400,120'")
+  # 體力 40–79 時按雙倍會跳「請選擇補充方式」(備用本性像素補充) → 已知體力不足 80 直接按單倍；
+  # 未知時若跳出補充窗，按「取消」(650,922) 回領獎窗再按單倍（絕不按「使用」）。
+  if ($script:LastStamina -ge 0 -and $script:LastStamina -lt 80) {
+    $claimOut = Invoke-CU @("click -X 780 -Y 700", "wait -Ms 1500", "ocr -Rect '1050,800,400,120'")
+  } else {
+    $claimOut = Invoke-CU @("click -X 1264 -Y 700", "wait -Ms 1500", "ocr -Rect '1050,800,400,120'")
+    if ($claimOut -notmatch '(\d+)\s*/\s*240') {
+      $chk = Invoke-CU @("ocr -Rect '300,100,1400,200'")
+      if ($chk -match '補\s*充\s*方\s*式') {
+        $claimOut = Invoke-CU @("click -X 650 -Y 922", "wait -Ms 1200", "click -X 780 -Y 700", "wait -Ms 1500", "ocr -Rect '1050,800,400,120'")
+      }
+    }
+  }
   if ($claimOut -match '領\s*取\s*獎\s*勵') {
     $claimOut = Invoke-CU @("click -X 780 -Y 700", "wait -Ms 1500", "ocr -Rect '1050,800,400,120'")
   }
@@ -386,6 +399,7 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
     if ($again -match '(\d+)\s*/\s*240') { $rem = [int]$Matches[1] } else { Exit-Script 7 "CLAIM_UNVERIFIED (round $round)" }
   }
   Write-Host "  Claimed! Remaining stamina: $rem / 240"
+  $script:LastStamina = $rem
 
   if ($rem -lt 40 -or $round -eq $MaxRounds) {
     Write-Host "  Done ($rem stamina left). Exiting domain..."

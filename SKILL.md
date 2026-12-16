@@ -47,7 +47,7 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
 | snapshot | `[-Window t] [-IncludeText] [-NoAnnotate]` | UIA element list, labels saved to `state\snapshot.json` |
 | find | `-Name n [-Window t] [-ControlType c]` | exact > prefix > contains |
 | screenshot | `[-Out f] [-NoGrid] [-Rect r] [-Scale 0.5] [-Jpeg]` | grid in global coords, green cross = cursor |
-| ocr | `[-Text q] [-Rect r] [-Scale 2] [-Lang ja]` | lines (or matches of q) with global centers; `-Lang` picks an installed Windows OCR language |
+| ocr | `[-Text q] [-Rect r] [-Scale 2] [-Lang ja] [-Image f]` | lines (or matches of q) with global centers; `-Lang` picks an installed Windows OCR language; `-Image` reads a PNG file instead of the screen (`-Rect`/output in image pixels; e.g. an Android screencap). Short CJK labels may be missed at one `-Scale` and read at another - retry with 1/2/3 |
 | click_text | `-Text q [-Index n] [-Rect r] [-Timeout s] [-Lang ja]` | OCR-polls until q appears, clicks it |
 | click / double_click / right_click / move | `-Label n` \| `-Name n [-Window t]` \| `-X -Y` | |
 | move_rel | `-X dx -Y dy [-Steps 10]` | relative mouse move (`SendInput` without `ABSOLUTE`), for 3D game cameras |
@@ -62,6 +62,7 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
 | pixel / wait_pixel | `-X -Y` / `-X -Y -Color RRGGBB [-Tolerance 24] [-Not]` | |
 | launch / activate | `-Text s [-Maximize]` | `launch` accepts an app/shortcut name (resolves Desktop/Start-menu `.lnk` target `.exe` directly, then falls back to Start-menu `AppsFolder`) or a direct `.exe`/`.lnk` path; moves window to target display |
 | windows / screen_size / clipboard / wait | `-Mode get\|set -Text s` / `-Ms 500` | |
+| exec | `-Text "<command line>" [-Timeout 10]` | runs a console command **in the daemon's session** (Session 1) and prints output + `exit=N`; for CLIs that only see the interactive desktop (e.g. LDPlayer `ldconsole`/`ld.exe`). Output goes via a temp file (child processes may hold pipes open) |
 | (all) | `-Display primary\|secondary\|all\|<index>` | default primary |
 
 Daemon: `run_in_session1.ps1 -Daemon status|start|stop|restart` (**restart after editing `cu_native.cs`**);

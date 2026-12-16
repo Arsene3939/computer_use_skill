@@ -245,13 +245,39 @@ def parse_extra_from_preference():
         tw_names = split_names(m_tw.group(1))[0] if m_tw else []
         return tw_names, jp_names
 
-    m = re.search(r"其餘\s*2\s*名指定[：:]\s*([^\r\n]+)", txt)
+    # Indented server lines right below the heading:
+    #   其餘 2 名指定：
+    #     台服：希婭、艾蕾
+    #     日服：ウィロー、エリー
+    m_block = re.search(r"其餘\s*2\s*名指定[：:][ \t]*\r?\n((?:[ \t]*(?:台服|日服)[：:][^\r\n]*\r?\n?){1,2})", txt)
+    if m_block:
+        block = m_block.group(1)
+        m_tw = re.search(r"台服[：:]\s*([^\r\n]+)", block)
+        m_jp = re.search(r"日服[：:]\s*([^\r\n]+)", block)
+        tw_names = split_names(m_tw.group(1))[0] if m_tw else []
+        jp_names = split_names(m_jp.group(1))[0] if m_jp else []
+        return tw_names, jp_names
+
+    m = re.search(r"其餘\s*2\s*名指定[：:][ \t]*([^\r\n]+)", txt)
     if not m:
         return [], []
     return split_names(m.group(1))
 
 
 # ---------------------------------------------------------------- game flow helpers
+class DateAbort(Exception):
+    """Screen is not where the script expects it: stop instead of clicking blind."""
+
+
+def read_date_count_retry(rc, tries=3):
+    for _ in range(tries):
+        n = read_date_count(rc)
+        if n >= 0:
+            return n
+        time.sleep(0.6)
+    return -1
+
+
 def read_date_count(rc):
     for txt, _, _ in ocr_rel(rc, 0.72, 0.87, 0.22, 0.10, scale=2):
         m = re.search(r"(\d)/5", txt)
@@ -278,7 +304,7 @@ def read_gift_screen_levels(jp, tw):
 
 def ensure_on_date_tab(jp, tw):
     """Open Heartlink -> Date tab if currently on Lobby."""
-    tw_hdr = "".join(t for t, _, _ in ocr_rel(tw, 0.03, 0.14, 0.20, 0.10, scale=2))
+    tw_hdr = "".join(t for t, _, _ in ocr_rel(tw, 0.03, 0.14, 0.20, 0.16, scale=2))
     if "邀約" in tw_hdr:
         return
     if "通訊" not in tw_hdr:
@@ -461,7 +487,19 @@ def run_selected_date(label, jp, tw, tmp_img, with_gift=True):
         else:
             time.sleep(1.5)
     if not reached:
-        print(f"  [WARN] {label}: timed out waiting for gift prompt; attempting gift click anyway")
+        # one more fast-forward, then a short re-poll; never click the gift slots blind
+        print(f"  [WARN] {label}: no gift prompt after 25s -> fast-forward once more")
+        click_rel(jp, *BTN_FAST_FWD, wait_ms=2500)
+        t1 = time.time()
+        while time.time() - t1 < 10:
+            tw_p = "".join(t for t, _, _ in ocr_rel(tw, 0.55, 0.64, 0.35, 0.30, scale=2))
+            jp_p = "".join(t for t, _, _ in ocr_rel(jp, 0.55, 0.64, 0.35, 0.30, scale=2))
+            if ("贈送" in tw_p or "離開" in tw_p) and ("退出" in jp_p):
+                reached = True
+                break
+            time.sleep(1.5)
+    if not reached:
+        raise DateAbort(f"{label}: gift prompt not reached on both servers (JP='{jp_p}', TW='{tw_p}')")
 
     jp_lv = tw_lv = None
     if with_gift:
@@ -480,13 +518,17 @@ def run_selected_date(label, jp, tw, tmp_img, with_gift=True):
         click_rel(jp, *OPT_LEAVE_DATE, wait_ms=2000)
 
     # 4. Dismiss return gift + affinity-up / level-up splashes until BOTH are back on Date list
+    back = False
     for _ in range(8):
         click_rel(jp, *BLANK_TAP, wait_ms=1800)
-        tw_hdr = "".join(t for t, _, _ in ocr_rel(tw, 0.03, 0.14, 0.20, 0.10, scale=2))
+        tw_hdr = "".join(t for t, _, _ in ocr_rel(tw, 0.03, 0.14, 0.20, 0.16, scale=2))
         jp_cnt = read_date_count(jp)
         if "邀約" in tw_hdr and jp_cnt >= 0:
             print(f"  returned to Date list (JP count={jp_cnt}/5)")
+            back = True
             break
+    if not back:
+        raise DateAbort(f"{label}: did not return to the Date list after 8 taps (TW header='{tw_hdr}')")
 
     return True, jp_lv, tw_lv
 
@@ -546,11 +588,34 @@ def main():
     ap.add_argument("--no-gift", action="store_true", help="skip giving gold gift")
     ap.add_argument("--stay", action="store_true", help="stay in Heartlink after finishing instead of returning to Lobby")
     ap.add_argument("--offline-test", action="store_true", help="run offline CV verification on saved screenshots")
+    ap.add_argument("--max-minutes", type=float, default=20, help="abort (exit 2) when the whole run takes longer than this")
     args = ap.parse_args()
 
     if args.offline_test:
         run_offline_test()
         return
+
+    try:
+        code = run_all(args)
+    except (DateAbort, RuntimeError, subprocess.TimeoutExpired) as e:
+        shot = REPO / "screenshots" / f"run_dates_fail_{time.strftime('%Y%m%d_%H%M%S')}.jpg"
+        try:
+            run_cu(f"screenshot -Scale 0.5 -Jpeg -Out '{shot}'")
+            print(f"[fail] screenshot: {shot}")
+        except Exception:
+            pass
+        print(f"RESULT: FAILED ({e})")
+        code = 2
+    sys.exit(code)
+
+
+def run_all(args):
+    """Returns 0 when both servers show 5/5, else 1. Raises DateAbort when the screen is unexpected."""
+    deadline = time.time() + args.max_minutes * 60
+
+    def check_time(where):
+        if time.time() > deadline:
+            raise DateAbort(f"total time limit {args.max_minutes} min exceeded before {where}")
 
     pref_tw, pref_jp = parse_extra_from_preference()
     tw_names = [s.strip() for s in (args.extra_tw or args.extra).split(",") if s.strip()] or pref_tw
@@ -572,6 +637,7 @@ def main():
     for idx, (fx, fy) in enumerate(PINNED_SLOTS, 1):
         if read_date_count(jp) >= 5:
             break
+        check_time(f"pinned #{idx}")
         click_rel(jp, fx, fy, wait_ms=500)
         ran, jp_lv, tw_lv = run_selected_date(f"Pinned #{idx}", jp, tw, tmp_img, with_gift=not args.no_gift)
         if ran and ((jp_lv and jp_lv >= 30) or (tw_lv and tw_lv >= 30)):
@@ -584,13 +650,14 @@ def main():
         tw_n = tw_names[i] if i < len(tw_names) else ""
         jp_n = jp_names[i] if i < len(jp_names) else ""
         label = f"JP:{jp_n}/TW:{tw_n}" if (jp_n and tw_n and jp_n != tw_n) else (tw_n or jp_n)
+        check_time(label)
         if find_and_select_extra(tw_n, jp_n, jp, tw, tmp_img, use_ja_ocr=ja_ok):
             ran, jp_lv, tw_lv = run_selected_date(label, jp, tw, tmp_img, with_gift=not args.no_gift)
             if ran and ((jp_lv and jp_lv >= 30) or (tw_lv and tw_lv >= 30)):
                 reminders.append((label, jp_lv, tw_lv))
 
-    final_jp = read_date_count(jp)
-    final_tw = read_date_count(tw)
+    final_jp = read_date_count_retry(jp)
+    final_tw = read_date_count_retry(tw)
     print(f"\n[summary] Dates completed: JP={final_jp}/5, TW={final_tw}/5")
     for label, jlv, tlv in reminders:
         print(f"REMINDER_LV30: {label} (JP=Lv{jlv}, TW=Lv{tlv}) -> please update local/preference.md")
@@ -598,7 +665,12 @@ def main():
     if not args.stay:
         click_rel(jp, *EXIT_HEARTLINK, wait_ms=2000)
 
-    print(f"RESULT: DONE (JP={final_jp}/5, TW={final_tw}/5)")
+    if final_jp == 5 and final_tw == 5:
+        print(f"RESULT: DONE (JP={final_jp}/5, TW={final_tw}/5)")
+        return 0
+    # -1 = count unreadable -> not verified
+    print(f"RESULT: INCOMPLETE (JP={final_jp}/5, TW={final_tw}/5) - check the screen and finish the rest by hand")
+    return 1
 
 
 if __name__ == "__main__":

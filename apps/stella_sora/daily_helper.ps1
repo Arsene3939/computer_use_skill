@@ -1,233 +1,261 @@
 ﻿param(
-  [ValidateSet('commissions','procurement','friends','shop','support','tower','tasks','one_date','pre_stamina','post_rescue','close_emus')]
+  [ValidateSet('commissions', 'procurement', 'friends', 'shop', 'support', 'tower', 'tasks', 'pre_stamina', 'post_rescue', 'close_emus', 'lobby', 'one_date')]
   [string]$Step = 'pre_stamina',
-  [switch]$WithGift = $true
+  [int[]]$Instances = @(0, 1)
 )
 
-# ステラソラ / 星塔旅人：雙開同步器日常步驟加速腳本（動態視窗比例座標 + TW/JP OCR 狀態確認）。
-# 前提：雙開模擬器（主控「雷電模擬器」右上、從屬「台」左下）已開啟同步器（Ctrl+9）。
-# 用法：
-#   .\daily_helper.ps1 -Step pre_stamina   # 從大廳依序執行：委託 → 採購 → 好友
-#   .\daily_helper.ps1 -Step one_date      # 心鏈「邀約」頁選好角色後，執行單次約會＋送金禮並回到邀約清單
-#   .\daily_helper.ps1 -Step post_rescue   # 從大廳依序執行：商城 → 事業支援 → 魔王之塔 → 任務（日課＋週間）
-#   .\daily_helper.ps1 -Step close_emus    # 關閉兩台雷電模擬器
-#   也支援單獨呼叫 commissions / procurement / friends / shop / support / tower / tasks。
-$ErrorActionPreference = 'Stop'
-$runner = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'run_in_session1.ps1'
+# ステラソラ / 星塔旅人：daily fixed steps, per instance, every action gated on OCR of an Android screencap.
+#   - Input: `ld -s <i> input tap` (no mouse; works with the synchronizer on, off or broken; windows may overlap).
+#   - Each step starts by returning to the lobby, waits for its page title before acting, dismisses
+#     popups until the page anchor is back, and verifies the lobby again at the end.
+#   - Instances run one after another (0 = JP, 1 = TW); any failure is reported and the script exits 1.
+# Usage:
+#   .\daily_helper.ps1 -Step pre_stamina      # commissions -> procurement -> friends
+#   .\daily_helper.ps1 -Step post_rescue      # shop -> support -> tower -> tasks
+#   .\daily_helper.ps1 -Step close_emus       # ldconsole quit both instances, verify processes are gone
+#   .\daily_helper.ps1 -Step tower -Instances 1   # one step on one server
+#   one_date (legacy, mouse + synchronizer) -> daily_helper_legacy.ps1
+if ($Step -eq 'one_date') { & (Join-Path $PSScriptRoot 'daily_helper_legacy.ps1') -Step one_date; exit $LASTEXITCODE }
 
-function Invoke-CU([string[]]$Batch) {
-  try { $out = & $runner -Batch @Batch 2>&1 } catch { $out = "ERROR: $_" }
-  return ($out -join "`n")
+. (Join-Path $PSScriptRoot 'ss_lib.ps1')
+
+$LobbyPat  = '魔王.塔'
+$LobbyRect = '1000,780,600,120'
+$TitleRect = '0,0,650,110'
+# reward / "tap to close" overlays (keep narrow: pages themselves contain words like 獲得)
+$PopupPat  = '獲得アイテム|獲得道具|アイテム獲得|獲得物品|タップして|タップで|點擊空白|点击空白|空白處|空白处|TAPTO'
+$ClaimPat  = '一括受取|快速領取|一鍵領取|全部領取'
+$script:Failures = New-Object Collections.Generic.List[string]
+
+function Tag([int]$i) { return $SS_Names[$i] }
+function Fail([int]$i, [string]$what) { SS-Log "  [$(Tag $i)] FAIL: $what"; $script:Failures.Add("$(Tag $i) $what") }
+
+function Test-Lobby([int]$i, [double]$timeout = 0) { return [bool](SS-Wait $i $LobbyPat $timeout $LobbyRect) }
+
+# Back to the lobby: tap the page's home button, else Android BACK; verify by OCR.
+$TowerPat  = '昇降機|升梯|魔王モ|魔王模式'
+$TowerRect = '500,760,1100,140'
+function Go-Lobby([int]$i, [double[]]$homePt = @(475, 50), [double]$timeout = 10) {
+  if (Test-Lobby $i) { return $true }
+  for ($k = 0; $k -lt 3; $k++) {
+    # the tower (家園) has its home button further left and reloads the lobby slowly
+    if (SS-Has $i $TowerPat $TowerRect @(1, 2)) { SS-Tap $i 179 48; if (Test-Lobby $i 25) { return $true } }
+    else { SS-Tap $i $homePt[0] $homePt[1]; if (Test-Lobby $i $timeout) { return $true } }
+    SS-Log "  [$(Tag $i)] not in lobby yet -> Android BACK (try $($k + 1))"
+    SS-Key $i 'KEYCODE_BACK'
+    if (Test-Lobby $i 5) { return $true }
+  }
+  return $false
 }
 
-function Strip-Spaces([string]$s) { return ($s -replace '\s+', '') }
+# Dismiss popups (tap $blank) until $anchor is visible and no popup text is left.
+function Settle([int]$i, [string]$anchor, [double[]]$blank, [double]$timeout = 15) {
+  $deadline = (Get-Date).AddSeconds($timeout)
+  do {
+    $o = SS-Ocr $i
+    $pop = SS-Find $o $PopupPat
+    if ((SS-Find $o $anchor) -and -not $pop) { return $true }
+    SS-Tap $i $blank[0] $blank[1]
+    Start-Sleep -Milliseconds 700
+  } while ((Get-Date) -lt $deadline)
+  return $false
+}
 
-function Get-EmuRects {
-  $out = Invoke-CU @("windows")
-  $jp = $null; $tw = $null
-  foreach ($line in ($out -split "`n")) {
-    if ($line -match 'dnplayer\s+\S+\s+\((\d+),(\d+)\)-\((\d+),(\d+)\)') {
-      $r = [pscustomobject]@{
-        L = [int]$Matches[1]; T = [int]$Matches[2]; R = [int]$Matches[3]; B = [int]$Matches[4]
-        W = ([int]$Matches[3] - [int]$Matches[1]); H = ([int]$Matches[4] - [int]$Matches[2])
-      }
-      if ($line -match '雷電模擬器') { $jp = $r }
-      elseif ($line -match '^\s*\*?\s*台\s+') { $tw = $r }
+# Open a page from the lobby and wait for its title.
+function Open-Page([int]$i, [double[]]$icon, [string]$titlePat, [double]$timeout = 12, [string]$rect = $TitleRect, [double]$scale = 1) {
+  if (-not (Go-Lobby $i)) { Fail $i 'could not reach lobby'; return $false }
+  for ($k = 0; $k -lt 2; $k++) {
+    SS-Tap $i $icon[0] $icon[1]
+    if (SS-Wait $i $titlePat $timeout $rect $scale) { return $true }
+    if (-not (Test-Lobby $i)) { break }   # moved somewhere unexpected: do not tap again
+  }
+  Fail $i "page '$titlePat' did not open"
+  return $false
+}
+
+# Tap a claim-all button while one is shown (max $max times), settling popups after each tap.
+function Claim-All([int]$i, [string]$anchor, [double[]]$blank, [string]$rect = '', [int]$max = 2) {
+  $n = 0
+  for ($k = 0; $k -lt $max; $k++) {
+    $b = if ($rect) { SS-Has $i $ClaimPat $rect } else { SS-Has $i $ClaimPat '0,0,1600,900' @(1, 2) }
+    if (-not $b) { break }
+    SS-Tap $i $b.X $b.Y; $n++
+    Start-Sleep -Milliseconds 900
+    if (-not (Settle $i $anchor $blank)) { Fail $i "popup after claim did not close ($anchor)"; break }
+  }
+  return $n
+}
+
+# ------------------------------------------------------------------ steps
+function Do-Commissions([int]$i) {
+  SS-Log "[$(Tag $i)] commissions (依頼/委託)"
+  $anchor = '依頼|委託'
+  if (-not (Open-Page $i @(1520, 145) $anchor)) { return }
+  $claims = 0; $deadline = (Get-Date).AddSeconds(90)
+  while ((Get-Date) -lt $deadline) {
+    $o = SS-Ocr $i
+    $skip = $o | Where-Object { $_.Norm -match 'スキップ|跳過|SKIP' -and $_.Y -lt 200 } | Select-Object -First 1
+    $again = SS-Find $o '再受注|再次派遣'
+    $claim = SS-Find $o $ClaimPat
+    if ($skip) { SS-Log '  bonus dialogue -> skip'; SS-Tap $i $skip.X $skip.Y }
+    elseif ($again) { SS-Log '  re-dispatch'; SS-Tap $i $again.X $again.Y; Start-Sleep -Milliseconds 1500 }
+    # 「受注上限 4/4」 is shown even while finished commissions wait to be claimed -> always press claim-all once first
+    elseif ($claim -and (SS-Find $o $anchor) -and $claims -lt 1) { SS-Log '  claim all'; SS-Tap $i $claim.X $claim.Y; $claims++; Start-Sleep -Milliseconds 2500 }
+    elseif ((SS-Find $o '上限') -and (SS-Find $o $anchor) -and -not (SS-Find $o $PopupPat)) { SS-Log '  all commissions dispatched'; break }
+    elseif ($claim -and (SS-Find $o $anchor) -and $claims -lt 2) { SS-Log '  claim all'; SS-Tap $i $claim.X $claim.Y; $claims++; Start-Sleep -Milliseconds 1500 }
+    elseif ($claim -and (SS-Find $o $anchor)) { Fail $i 'commissions: nothing to claim but slots not full'; break }
+    else { SS-Tap $i 800 885; Start-Sleep -Milliseconds 800 }
+  }
+  if ((Get-Date) -ge $deadline) { Fail $i 'commissions: timeout' }
+  if (-not (Go-Lobby $i)) { Fail $i 'commissions: could not return to lobby' }
+}
+
+function Do-DailyGift([int]$i, [string]$name, [double[]]$icon, [string]$anchor, [double[]]$giftPt) {
+  # shop / procurement: free daily gift at the bottom-left, label turns into 受取済み / 已領取
+  SS-Log "[$(Tag $i)] $name"
+  if (-not (Open-Page $i $icon $anchor)) { return }
+  $doneRect = '0,740,330,160'
+  if (SS-Has $i '受取済|已領取' $doneRect) { SS-Log '  already claimed' }
+  else {
+    SS-Tap $i $giftPt[0] $giftPt[1]
+    Start-Sleep -Milliseconds 1200
+    if (-not (Settle $i $anchor @(800, 40))) { Fail $i "$name popup did not close" }
+    if (SS-Has $i '受取済|已領取' $doneRect) { SS-Log '  claimed' } else { Fail $i "$name gift not confirmed (no 受取済/已領取)" }
+  }
+  if (-not (Go-Lobby $i)) { Fail $i "$name could not return to lobby" }
+}
+
+function Do-Procurement([int]$i) { Do-DailyGift $i 'procurement (調達/採購)' @(1412, 145) '調達|採購' @(100, 770) }
+function Do-Shop([int]$i) { Do-DailyGift $i 'shop (ショップ/商城)' @(179, 185) 'ショップ|商城' @(90, 790) }
+
+function Do-Friends([int]$i) {
+  SS-Log "[$(Tag $i)] friends (フレンド/好友)"
+  $anchor = 'フレンド|好友'
+  if (-not (Open-Page $i @(1362, 50) $anchor)) { return }
+  $tab = SS-TapText $i 'フレンドリスト|好友清單' 5
+  if (-not $tab) { Fail $i 'friends: list tab not found'; Go-Lobby $i | Out-Null; return }
+  Start-Sleep -Milliseconds 1500
+  foreach ($pat in @('一括受取|快速獲得', '一括贈る|快速贈送')) {
+    $b = SS-Find (SS-Ocr $i) $pat
+    if ($b) {
+      SS-Tap $i $b.X $b.Y; SS-Log "  tapped $($b.Norm)"; Start-Sleep -Milliseconds 1200
+      if (-not (Settle $i $anchor @(800, 40))) { Fail $i "friends popup after $($b.Norm) did not close" }
+    } else { SS-Log "  no '$pat' button (empty list?)" }
+  }
+  if (-not (Go-Lobby $i)) { Fail $i 'friends: could not return to lobby' }
+}
+
+function Do-Support([int]$i) {
+  SS-Log "[$(Tag $i)] support (事業支援/基金)"
+  $anchor = '事業支援|創業|基金'
+  if (-not (Open-Page $i @(280, 185) $anchor)) { return }
+  if (SS-Wait $i '事業支援を解放' 0) { Fail $i 'support: season cover (事業支援を解放) - unlock it manually once'; Go-Lobby $i | Out-Null; return }
+  $n = 0
+  # claiming goals can level the support up -> an overlay / tab switch hides the sub-tabs (2026-12-15):
+  # on a miss, tap blank, re-open the goals tab and retry
+  function Tap-SupportTab([string]$pat, [bool]$goals) {
+    for ($r = 0; $r -lt 3; $r++) {
+      $t = SS-TapText $i $pat 4
+      if ($t) { return $t }
+      SS-Tap $i 800 40; Start-Sleep -Milliseconds 1000
+      if ($goals) { SS-TapText $i '事業目標|營業目標' 3 | Out-Null; Start-Sleep -Milliseconds 800 }
+    }
+    return $null
+  }
+  SS-TapText $i '事業目標|營業目標' 4 | Out-Null; Start-Sleep -Milliseconds 800
+  foreach ($sub in @('本日の目標|今日目標', '今週の目標|本週營業目標|本週')) {
+    $t = Tap-SupportTab $sub $true
+    if (-not $t) { Fail $i "support: tab '$sub' not found"; continue }
+    Start-Sleep -Milliseconds 800
+    $n += Claim-All $i $anchor @(800, 40)
+  }
+  $t = Tap-SupportTab '補助物資|基金補貼' $false
+  if ($t) { Start-Sleep -Milliseconds 800; $n += Claim-All $i $anchor @(800, 40) } else { Fail $i 'support: 補助物資 tab not found' }
+  SS-Log "  claim taps: $n"
+  if (-not (Go-Lobby $i)) { Fail $i 'support: could not return to lobby' }
+}
+
+function Do-Tower([int]$i) {
+  SS-Log "[$(Tag $i)] tower (魔王ノ塔)"
+  $towerPat = '昇降機|升梯|魔王モ|魔王模式|訪問|出巡'
+  $barRect = '500,760,1100,140'
+  # the tower scene loads slowly (10-15 s), wait for its bottom bar
+  if (-not (Open-Page $i @(1142, 810) $towerPat 40 $barRect 2)) { return }
+  Start-Sleep -Milliseconds 1500
+  $gift = (SS-Ocr $i) | Where-Object { $_.Norm -match '贈り物|饋贈|受取|領取' -and $_.Y -lt 760 } | Select-Object -First 1
+  if ($gift) { SS-Log "  gift: $($gift.Norm)"; SS-Tap $i $gift.X $gift.Y }
+  else { SS-Log '  no gift text -> tap usual gift spot'; SS-Tap $i 796 645 }
+  Start-Sleep -Milliseconds 1500
+  if (-not (Settle $i $towerPat @(300, 200))) { Fail $i 'tower: gift popup did not close' }
+  SS-Log '  pat (hand icon)'
+  SS-Tap $i 1504 568
+  Start-Sleep -Milliseconds 2000
+  if (-not (Settle $i $towerPat @(300, 200))) { Fail $i 'tower: pat popup did not close' }
+  if (-not (Go-Lobby $i @(179, 48) 20)) { Fail $i 'tower: could not return to lobby' }
+}
+
+function Do-Tasks([int]$i) {
+  SS-Log "[$(Tag $i)] tasks (任務 日課+週間)"
+  $anchor = '任務'
+  if (-not (Open-Page $i @(1194, 145) $anchor)) { return }
+  # left, just below the reward band: bottom blank would switch the tab back, and (450,393) hits the
+  # first reward icon when the row is wide (7 items) -> opens an item tooltip instead of closing
+  $blank = @(300, 640)
+  foreach ($tab in @(@{ Name = 'daily'; Pat = '日課|今日事務'; Pt = @(690, 830) }, @{ Name = 'weekly'; Pat = '週間課題|每週事務'; Pt = @(930, 830) })) {
+    $t = SS-Find (SS-Ocr $i '300,790,1000,90' 2) $tab.Pat
+    if ($t) { SS-Tap $i $t.X 830 } else { SS-Tap $i $tab.Pt[0] $tab.Pt[1] }
+    Start-Sleep -Milliseconds 1200
+    $n = Claim-All $i $anchor $blank '1200,680,400,120' 1
+    # progress chests (top-right 受取 / 領取) are not included in claim-all
+    SS-Tap $i 1432 81
+    Start-Sleep -Milliseconds 1200
+    if (-not (Settle $i $anchor $blank)) { Fail $i "tasks: popup after $($tab.Name) chest did not close" }
+    $p = (SS-Has $i '^\d+$' '760,80,140,70').Norm
+    SS-Log "  $($tab.Name): claim-all taps=$n, progress=$p"
+  }
+  if (-not (Go-Lobby $i)) { Fail $i 'tasks: could not return to lobby' }
+}
+
+function Do-CloseEmus([int[]]$which) {
+  SS-Log '[all] close emulators (ldconsole quit)'
+  foreach ($i in $which) { $null = SS-Ld "ldconsole.exe quit --index $i" }
+  $deadline = (Get-Date).AddSeconds(45)
+  do {
+    Start-Sleep -Seconds 2
+    $l = SS-List
+    $alive = @($which | Where-Object { $l.ContainsKey($_) -and $l[$_].Pid -gt 0 })
+  } while ($alive.Count -and (Get-Date) -lt $deadline)
+  if ($alive.Count) {
+    SS-Log "  still running: $($alive -join ',') -> quitall"
+    $null = SS-Ld 'ldconsole.exe quitall'
+    Start-Sleep -Seconds 5
+    $l = SS-List
+    $alive = @($which | Where-Object { $l.ContainsKey($_) -and $l[$_].Pid -gt 0 })
+  }
+  if ($alive.Count) { $script:Failures.Add("close_emus: still running $($alive -join ',')") }
+  else { SS-Log '  all closed' }
+}
+
+# ------------------------------------------------------------------ main
+if ($Step -eq 'close_emus') { SS-Init @(); Do-CloseEmus $Instances }
+else {
+  SS-Init $Instances
+  $plan = switch ($Step) {
+    'pre_stamina' { @('Do-Commissions', 'Do-Procurement', 'Do-Friends') }
+    'post_rescue' { @('Do-Shop', 'Do-Support', 'Do-Tower', 'Do-Tasks') }
+    'lobby'       { @('Go-Lobby') }
+    default       { @('Do-' + (Get-Culture).TextInfo.ToTitleCase($Step)) }
+  }
+  foreach ($fn in $plan) {
+    foreach ($i in $Instances) {
+      if ($fn -eq 'Go-Lobby') { if (-not (Go-Lobby $i)) { Fail $i 'lobby not reached' } else { SS-Log "[$(Tag $i)] in lobby" } }
+      else { & $fn $i }
     }
   }
-  if (-not $jp -or -not $tw) { Write-Error "EMU_WINDOWS_NOT_FOUND"; exit 2 }
-  return @{ JP = $jp; TW = $tw }
 }
 
-function Pt($r, [double]$fx, [double]$fy) {
-  return @([int][math]::Round($r.L + $r.W * $fx), [int][math]::Round($r.T + $r.H * $fy))
-}
-function RectStr($r, [double]$fx, [double]$fy, [double]$fw, [double]$fh) {
-  $x = [int][math]::Round($r.L + $r.W * $fx)
-  $y = [int][math]::Round($r.T + $r.H * $fy)
-  $w = [int][math]::Round($r.W * $fw)
-  $h = [int][math]::Round($r.H * $fh)
-  return "$x,$y,$w,$h"
-}
-function Click-Rel($r, [double]$fx, [double]$fy, [int]$waitMs = 600) {
-  $p = Pt $r $fx $fy
-  $null = Invoke-CU @("click -X $($p[0]) -Y $($p[1])", "wait -Ms $waitMs")
-}
-function Ocr-Rel($r, [double]$fx, [double]$fy, [double]$fw, [double]$fh, [int]$scale = 2) {
-  $rect = RectStr $r $fx $fy $fw $fh
-  return Strip-Spaces (Invoke-CU @("ocr -Rect '$rect' -Scale $scale"))
-}
-
-$emus = Get-EmuRects
-$jp = $emus.JP; $tw = $emus.TW
-$jpTitle = Pt $jp 0.40 0.025
-$null = Invoke-CU @("click -X $($jpTitle[0]) -Y $($jpTitle[1])", "wait -Ms 250")
-
-function Go-Home([double]$hx = 0.2869, [double]$hy = 0.1028, [int]$waitMs = 2000) {
-  Click-Rel $jp $hx $hy $waitMs
-}
-
-function Do-Commissions {
-  Write-Host "[step] commissions (依頼/委託)"
-  Click-Rel $jp 0.9156 0.1947 2200
-  Click-Rel $jp 0.8712 0.8879 2000
-
-  # 若任一服跳出角色額外獎勵對話，各自跳過並關閉獲得道具
-  for ($k = 0; $k -lt 4; $k++) {
-    $twDlg = Ocr-Rel $tw 0.01 0.04 0.12 0.08
-    if ($twDlg -match '跳過') {
-      Write-Host "  TW bonus dialogue -> skip"
-      Click-Rel $tw 0.0533 0.0623 1000
-      Click-Rel $tw 0.4494 0.9034 800
-      $null = Invoke-CU @("click -X $($jpTitle[0]) -Y $($jpTitle[1])", "wait -Ms 250")
-    }
-    $jpDlg = Ocr-Rel $jp 0.01 0.04 0.12 0.08
-    if ($jpDlg -match 'スキップ|SKIP') {
-      Write-Host "  JP bonus dialogue -> pause sync & skip"
-      Click-Rel $jp 0.5968 0.0249 250
-      Click-Rel $jp 0.0533 0.0623 1000
-      Click-Rel $jp 0.4494 0.9034 800
-      Click-Rel $jp 0.5968 0.0249 250
-    }
-    $twDone = Ocr-Rel $tw 0.20 0.12 0.45 0.12
-    if ($twDone -match '委託完成') { break }
-    Start-Sleep -Milliseconds 600
-  }
-
-  # 再次派遣
-  Click-Rel $jp 0.5915 0.8022 2000
-  Click-Rel $jp 0.4494 0.9034 800
-  Go-Home
-}
-
-function Do-Procurement {
-  Write-Host "[step] procurement (調達/採購)"
-  Click-Rel $jp 0.8535 0.1947 2000
-  Click-Rel $jp 0.0586 0.8333 1500
-  Click-Rel $jp 0.4494 0.9034 800
-  Go-Home
-}
-
-function Do-Friends {
-  Write-Host "[step] friends (フレンド/好友)"
-  Click-Rel $jp 0.8224 0.1059 1500
-  Click-Rel $jp 0.1030 0.3349 1200
-  Click-Rel $jp 0.7291 0.9190 1200
-  Click-Rel $jp 0.4494 0.9034 600
-  Click-Rel $jp 0.8712 0.9190 1200
-  Go-Home
-}
-
-function Do-Shop {
-  Write-Host "[step] shop (ショップ/商城)"
-  Click-Rel $jp 0.1385 0.2259 2000
-  Click-Rel $jp 0.0586 0.8723 1500
-  Click-Rel $jp 0.4494 0.9034 800
-  Go-Home
-}
-
-function Do-Support {
-  Write-Host "[step] support (事業支援/基金)"
-  Click-Rel $jp 0.1741 0.2259 2200
-  # 今日目標 -> 一括受取
-  Click-Rel $jp 0.7158 0.8723 1000
-  Click-Rel $jp 0.4494 0.9034 600
-  # 本週目標 -> 一括受取
-  Click-Rel $jp 0.6004 0.4283 600
-  Click-Rel $jp 0.7158 0.8723 1000
-  Click-Rel $jp 0.4494 0.9034 600
-  # 補助物資 / 基金補貼 -> 一括受取
-  Click-Rel $jp 0.5027 0.2259 1000
-  Click-Rel $jp 0.7158 0.8723 1200
-  Click-Rel $jp 0.4494 0.9034 600
-  Go-Home
-}
-
-function Do-Tower {
-  Write-Host "[step] tower (魔王ノ塔)"
-  Click-Rel $jp 0.6758 0.9034 6000
-  Click-Rel $jp 0.4805 0.7321 1500
-  Click-Rel $jp 0.4494 0.9034 1000
-  Click-Rel $jp 0.9094 0.6511 2500
-  Click-Rel $jp 0.4494 0.9034 800
-  Go-Home 0.1075 0.1028 3500
-}
-
-function Do-Tasks {
-  Write-Host "[step] tasks (任務 日課+週間)"
-  Click-Rel $jp 0.7202 0.1947 2000
-  # 日課：先一括受取，再領右上 30~150 寶箱（空白點避開下方頁籤）
-  Click-Rel $jp 0.8446 0.8333 1200
-  Click-Rel $jp 0.2718 0.4673 600
-  Click-Rel $jp 0.8623 0.1340 1200
-  Click-Rel $jp 0.2718 0.4673 600
-  # 週間課題：切換頁籤 -> 一括受取 -> 右上寶箱
-  Click-Rel $jp 0.6048 0.9268 800
-  Click-Rel $jp 0.8446 0.8333 1200
-  Click-Rel $jp 0.2718 0.4673 600
-  Click-Rel $jp 0.8623 0.1340 1200
-  Click-Rel $jp 0.2718 0.4673 600
-  Go-Home
-}
-
-function Do-OneDate {
-  Write-Host "[step] one_date (邀約＋送金禮)"
-  Click-Rel $jp 0.6714 0.9003 1200
-  # 若跳出「開始邀約」確認框，各自勾「今日不再提醒」再按確認（兩服勾選框 X 略有差異）
-  $twModal = Ocr-Rel $tw 0.12 0.20 0.25 0.10
-  if ($twModal -match '開始邀約') {
-    Write-Host "  confirm modal detected -> checking 'don't show today' on both"
-    Click-Rel $jp 0.5968 0.0249 250   # pause sync
-    Click-Rel $jp 0.4254 0.6012 250   # JP checkbox
-    Click-Rel $jp 0.5968 0.0249 250   # resume sync
-    Click-Rel $tw 0.4352 0.6012 250   # TW checkbox (slave, no sync)
-    $null = Invoke-CU @("click -X $($jpTitle[0]) -Y $($jpTitle[1])", "wait -Ms 250")
-    Click-Rel $jp 0.5826 0.7165 2200  # 確認
-  } else {
-    Start-Sleep -Milliseconds 1000
-  }
-  # 選第 1 個地點 -> 快轉劇情
-  Click-Rel $jp 0.8490 0.3972 2200
-  Click-Rel $jp 0.8934 0.1558 5000
-  if ($WithGift) {
-    Click-Rel $jp 0.7336 0.7399 1000  # 贈る / 贈送禮物
-    Click-Rel $jp 0.6092 0.5530 400   # 第 2 列第 1 格（通用金禮）
-    Click-Rel $jp 0.8224 0.8847 6500  # 贈る
-  } else {
-    Click-Rel $jp 0.7336 0.8200 2000  # 退出 / 離開
-  }
-  # 點掉回禮與好感提升畫面，直到 TW 回到「邀約」頁
-  for ($k = 0; $k -lt 6; $k++) {
-    Click-Rel $jp 0.4494 0.9034 1600
-    $twBack = Ocr-Rel $tw 0.03 0.14 0.16 0.08
-    if ($twBack -match '邀約') {
-      # 多等一次避免 JP 剛升等還卡在好感畫面
-      $jpLvl = Ocr-Rel $jp 0.65 0.18 0.25 0.12
-      if ($jpLvl -notmatch '信頼度') { break }
-    }
-  }
-}
-
-function Do-CloseEmus {
-  Write-Host "[step] close_emus"
-  Click-Rel $jp 0.6270 0.0249 300   # stop sync
-  Click-Rel $jp 0.9556 0.0249 900   # close JP
-  Click-Rel $jp 0.5604 0.5530 1500  # confirm JP close
-  Click-Rel $tw 0.9556 0.0249 900   # close TW
-  Click-Rel $tw 0.5604 0.5530 1500  # confirm TW close
-}
-
-switch ($Step) {
-  'commissions' { Do-Commissions }
-  'procurement' { Do-Procurement }
-  'friends'     { Do-Friends }
-  'shop'        { Do-Shop }
-  'support'     { Do-Support }
-  'tower'       { Do-Tower }
-  'tasks'       { Do-Tasks }
-  'one_date'    { Do-OneDate }
-  'pre_stamina' { Do-Commissions; Do-Procurement; Do-Friends }
-  'post_rescue' { Do-Shop; Do-Support; Do-Tower; Do-Tasks }
-  'close_emus'  { Do-CloseEmus }
+if ($Failures.Count) {
+  Write-Host "RESULT: FAILED ($Step) - $($Failures -join '; ')"
+  exit 1
 }
 Write-Host "RESULT: DONE ($Step)"
