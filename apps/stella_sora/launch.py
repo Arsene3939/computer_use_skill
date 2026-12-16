@@ -293,10 +293,10 @@ def window_rect(hwnd):
     return r.left, r.top, r.right, r.bottom
 
 
-def place(hwnd, height, corner):
+def place(hwnd, height, corner, work_area=None, behind=False):
     """Resize to `height` (LDPlayer derives width from its aspect ratio), then put the
-    window flush against `corner` ('tr' or 'bl') of the primary work area."""
-    L, T, R, B = primary_work_area()
+    window flush against `corner` ('tr' or 'bl') of `work_area` (default: primary work area)."""
+    L, T, R, B = work_area if work_area else primary_work_area()
     user32.ShowWindow(hwnd, SW_RESTORE)
     l, t, r, b = window_rect(hwnd)
     w0 = round((r - l) * height / max(1, b - t))
@@ -311,7 +311,11 @@ def place(hwnd, height, corner):
         l, t, r, b = window_rect(hwnd)
         w, h = r - l, b - t
     x, y = (R - w, T) if corner == "tr" else (L, B - h)
-    user32.MoveWindow(hwnd, x, y, w, h, True)
+    if behind:
+        # HWND_BOTTOM = 1, SWP_NOACTIVATE = 0x0010
+        user32.SetWindowPos(hwnd, 1, x, y, w, h, 0x0010)
+    else:
+        user32.MoveWindow(hwnd, x, y, w, h, True)
 
 
 def focus_by_titlebar_click(hwnd):
@@ -361,14 +365,26 @@ def wait_until(pred, timeout, what, interval=1.0):
     raise TimeoutError(f"timed out after {timeout}s waiting for {what}")
 
 
+def default_ld_dir():
+    env = os.environ.get("LDPLAYER_DIR")
+    if env:
+        return env
+    for cand in (r"C:\LDPlayer\LDPlayer9", r"F:\LDPlayer\LDPlayer9", r"D:\LDPlayer\LDPlayer9"):
+        if Path(cand, "ldconsole.exe").exists():
+            return cand
+    return r"C:\LDPlayer\LDPlayer9"
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ld-dir", default=os.environ.get("LDPLAYER_DIR", r"C:\LDPlayer\LDPlayer9"))
+    ap.add_argument("--ld-dir", default=default_ld_dir())
     ap.add_argument("--instances", default="0,1",
                     help="comma-separated LDPlayer indices; first = top-right window and sync master")
     ap.add_argument("--timeout", type=int, default=1200, help="seconds allowed for reaching the lobby")
     ap.add_argument("--no-sync", action="store_true", help="do not turn on the synchronizer")
     ap.add_argument("--no-arrange", action="store_true", help="leave emulator windows where they are")
+    ap.add_argument("--work-area", default="", help="target work area L,T,R,B (overrides primary monitor)")
+    ap.add_argument("--behind", action="store_true", help="place windows at HWND_BOTTOM without activating")
     ap.add_argument("--no-pause", action="store_true", help="on error exit immediately")
     args = ap.parse_args()
 
@@ -403,12 +419,15 @@ def main():
         wait_until(lambda: booted(inst), 240, f"{inst} Android boot", interval=2)
         log(f"{inst}: Android booted (hwnd={inst.hwnd})")
 
-    # 3. arrange windows on the primary monitor
+    # 3. arrange windows on target work area (default: primary monitor)
     if not args.no_arrange:
-        L, T, R, B = primary_work_area()
+        if args.work_area:
+            L, T, R, B = map(int, args.work_area.split(","))
+        else:
+            L, T, R, B = primary_work_area()
         height = round((B - T) * 858 / 1380)
         for k, inst in enumerate(insts[:2]):
-            place(inst.hwnd, height, "tr" if k == 0 else "bl")
+            place(inst.hwnd, height, "tr" if k == 0 else "bl", work_area=(L, T, R, B), behind=args.behind)
             log(f"{inst}: window -> {window_rect(inst.hwnd)}")
 
     for inst in insts:

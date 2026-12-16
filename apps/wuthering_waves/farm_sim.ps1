@@ -19,7 +19,9 @@
   # 單倍領獎所需最低結晶波片（模擬領域 40、無音清剿 60）
   [int]$MinWaveplates = 40,
   # 無啟動裝置副本（如無音清剿：進本／再次挑戰後直接開戰倒數，不需按 F 開怪）
-  [switch]$NoStartDevice
+  [switch]$NoStartDevice,
+  # 目標螢幕：primary（預設）或 1 / secondary 等（與 computer_use.ps1 -Display 相同）
+  [string]$Display = 'primary'
 )
 
 # 模擬領域多輪自動刷：開戰 → 戰鬥 → 依畫面寶箱標記（N米）自動找回音之鑰 → 領獎 → 再次挑戰。
@@ -45,7 +47,7 @@ Write-Heartbeat 'startup' 'running'
 function Invoke-CU([string[]]$Batch) {
   # 直接在本程序呼叫 client（每次 ~50 ms），並支援 daemon 重啟退避重試與緊急中止偵測
   try {
-    return (Invoke-CUBatch $runner $Batch $script:RepoRoot 2)
+    return (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $Display)
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
     return "ERROR: $($_.Exception.Message)"
@@ -82,15 +84,27 @@ function Register-Turn([int]$u) {
 
 # ---------- 自動找領獎點 ----------
 
-function Get-PrimaryRect {
+function Get-TargetRect {
   $out = Invoke-CU @("screen_size")
-  foreach ($ln in ($out -split "`n")) {
+  $lines = $out -split "`n"
+  $targetIdx = -1
+  foreach ($ln in $lines) {
+    if ($ln -match 'target\s*\([^)]*\):\s*display\s+(\d+)') { $targetIdx = [int]$Matches[1]; break }
+  }
+  foreach ($ln in $lines) {
+    if ($targetIdx -ge 0 -and $ln -match "^\s*display\s+$targetIdx\b.*:\s*\((-?\d+),(-?\d+)\)-\((-?\d+),(-?\d+)\)") {
+      return @{ L = [int]$Matches[1]; T = [int]$Matches[2]; R = [int]$Matches[3]; B = [int]$Matches[4] }
+    }
+  }
+  foreach ($ln in $lines) {
     if ($ln -match '\[primary\]:\s*\((-?\d+),(-?\d+)\)-\((-?\d+),(-?\d+)\)') {
       return @{ L = [int]$Matches[1]; T = [int]$Matches[2]; R = [int]$Matches[3]; B = [int]$Matches[4] }
     }
   }
   return @{ L = 0; T = 0; R = 1920; B = 1080 }
 }
+$script:Scr = Get-TargetRect
+function RectStr([int]$x, [int]$y, [int]$w, [int]$h) { return "$($script:Scr.L + $x),$($script:Scr.T + $y),$w,$h" }
 
 
 . (Join-Path $PSScriptRoot 'marker_finder.ps1')   # 標記圖示（白色圓環）像素偵測
@@ -151,7 +165,7 @@ function Reset-Pitch {
 }
 
 function Find-And-Open-Reward {
-  $scr = Get-PrimaryRect
+  $scr = Get-TargetRect
   $cx = [int](($scr.L + $scr.R) / 2)
   $cy = [int](($scr.T + $scr.B) / 2)
   $width = $scr.R - $scr.L
@@ -322,12 +336,13 @@ function Find-And-Open-Reward {
 
 # 點「再次挑戰」並確認真的回到副本（出現「開啟挑戰」）；失敗即結束，避免後續在錯誤畫面空轉
 function Invoke-Retry {
-  Write-Host "  Clicking Retry (1200, 922)..."
+  $rx = $script:Scr.L + 1200; $ry = $script:Scr.T + 922
+  Write-Host "  Clicking Retry ($rx, $ry)..."
   if ($NoStartDevice) {
-    $out = Invoke-CU @("activate -Text '鳴潮'", "click -X 1200 -Y 922", "wait_for -Condition ocr_gone -Text '剩餘' -Timeout 25", "wait -Ms 3000")
+    $out = Invoke-CU @("activate -Text '鳴潮'", "click -X $rx -Y $ry", "wait_for -Condition ocr_gone -Text '剩餘' -Timeout 25", "wait -Ms 3000")
     if ($out -notmatch 'OK:') { Exit-Script 4 'RETRY_FAILED' }
   } else {
-    $out = Invoke-CU @("activate -Text '鳴潮'", "click -X 1200 -Y 922", "wait_for -Condition ocr -Text '開啟挑戰' -Timeout 30", "wait -Ms 500")
+    $out = Invoke-CU @("activate -Text '鳴潮'", "click -X $rx -Y $ry", "wait_for -Condition ocr -Text '開啟挑戰' -Timeout 30", "wait -Ms 500")
     if ($out -notmatch 'OK:') { Exit-Script 4 'RETRY_FAILED' }
   }
 }
@@ -336,6 +351,7 @@ Assert-Healthy
 if ($StartWithRetry) { Invoke-Retry }
 
 function Start-Challenge {
+  $startRect = RectStr 0 260 360 120
   $out = Invoke-CU @(
     "activate -Text '鳴潮'",
     "key -Keys '2'",
@@ -344,7 +360,7 @@ function Start-Challenge {
     "wait -Ms 250",
     "key -Keys 'f'",
     "wait -Ms 1200",
-    "ocr -Rect '0,260,360,120'"
+    "ocr -Rect '$startRect'"
   )
   if ($out -match '擊\s*敗\s*敵\s*人|點\s*擊\s*放\s*棄') { return $true }
   foreach ($n in @(@("w", 500), @("s", 900), @("d", 500), @("a", 1000), @("w", 500))) {
@@ -355,7 +371,7 @@ function Start-Challenge {
       "wait -Ms 200",
       "key -Keys 'f'",
       "wait -Ms 1200",
-      "ocr -Rect '0,260,360,120'"
+      "ocr -Rect '$startRect'"
     )
     if ($out -match '擊\s*敗\s*敵\s*人|點\s*擊\s*放\s*棄') { return $true }
   }
@@ -376,9 +392,9 @@ function Invoke-Combat {
       $cmds += "wait -Ms $($rng.Next(320, 420))"
       $cmds += "key -Keys 'space'"
       $cmds += "wait -Ms $($rng.Next(160, 230))"
-      $cmds += "click -X $($rng.Next(945, 975)) -Y $($rng.Next(525, 555))"
+      $cmds += "click -X $($script:Scr.L + $rng.Next(945, 975)) -Y $($script:Scr.T + $rng.Next(525, 555))"
       $cmds += "wait -Ms $($rng.Next(190, 260))"
-      $cmds += "click -X $($rng.Next(945, 975)) -Y $($rng.Next(525, 555))"
+      $cmds += "click -X $($script:Scr.L + $rng.Next(945, 975)) -Y $($script:Scr.T + $rng.Next(525, 555))"
       $cmds += "wait -Ms $($rng.Next(400, 520))"
       $cmds += "key -Keys '1'"
       $cmds += "wait -Ms $($rng.Next(220, 300))"
@@ -395,9 +411,10 @@ function Invoke-Combat {
     if ($chunk % 2 -eq 1) { $cmds += "key -Keys 'r'" }
 
     $ms = 0
+    $trackerRect = RectStr 0 240 420 160
     while ($ms -lt 5500) {
-      $x = $rng.Next(945, 975)
-      $y = $rng.Next(525, 555)
+      $x = $script:Scr.L + $rng.Next(945, 975)
+      $y = $script:Scr.T + $rng.Next(525, 555)
       # ~15% chance to perform a Heavy Attack (hold left click 550-750ms)
       if ($rng.Next(7) -eq 0) {
         $hold = $rng.Next(550, 750)
@@ -411,7 +428,7 @@ function Invoke-Combat {
       $ms += $w + 110
     }
     $cmds += "key -Keys 'e'"
-    $cmds += "ocr -Rect '0,240,420,160'"
+    $cmds += "ocr -Rect '$trackerRect'"
 
     $st = Get-CombatState (Invoke-CU $cmds)
     # 讀不到任務欄（大招／技能演出隱藏 HUD、閃光、轉場）≠ 戰鬥結束：只等明確的結束證據。
@@ -419,7 +436,7 @@ function Invoke-Combat {
     # 讀不到時只快速重讀 2 次（各 ~0.4 s，HUD 常在演出後很快回來）；仍讀不到或剛清完（N/N）
     # 都不久等（舊版每次等 ~1 s 重讀多次，會停手好幾秒），直接打下一段，段尾再讀一次。
     for ($q = 0; $q -lt 2 -and $st.State -eq 'unknown'; $q++) {
-      $st = Get-CombatState (Invoke-CU @("wait -Ms 300", "ocr -Rect '0,240,420,160'"))
+      $st = Get-CombatState (Invoke-CU @("wait -Ms 300", "ocr -Rect '$trackerRect'"))
     }
     if ($st.State -eq 'cleared') { $clearedHits++ } elseif ($st.State -ne 'unknown') { $clearedHits = 0 }
     Write-Host "  Chunk $chunk | tracker=$($st.State) '$($st.Text)'"
@@ -431,7 +448,7 @@ function Invoke-Combat {
     if ($st.State -eq 'unknown') {
       $unknownChunks++
       if ($NoStartDevice -and ($clearedHits -ge 1 -or $unknownChunks -ge 2)) {
-        $rw = Read-RewardState (Get-PrimaryRect)
+        $rw = Read-RewardState (Get-TargetRect)
         if ($rw.Dialog -or $rw.Prompt -or $rw.Marker -or $rw.Icon) {
           Write-Host "  Combat ended! (NoStartDevice: tracker gone & reward indicator visible)"
           return $true
@@ -473,7 +490,7 @@ function Get-Remaining([string]$out) {
 
 # 結算頁「剩餘」右側數字是否為紅字（體力不足時顯示紅色）：截小塊數紅色像素
 function Test-RedRemaining {
-  $out = Invoke-CU @("screenshot -Rect '1150,965,110,55' -NoGrid")
+  $out = Invoke-CU @("screenshot -Rect '$(RectStr 1150 965 110 55)' -NoGrid")
   $png = $null
   foreach ($ln in ($out -split "`n")) { if ($ln -match '^\s*([A-Za-z]:\\.*\.png)\s*$') { $png = $Matches[1]; break } }
   if (-not $png -or -not (Test-Path $png)) { return $false }
@@ -537,19 +554,20 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
 
   # 雙倍領取 (1260, 665)，不夠或 -SingleClaim 時單倍 (640, 665)；等「剩餘」出現即讀（取代固定等 4.5 秒）
   Set-Phase 'claim'
-  $claimWait = @("wait_for -Condition ocr -Text '剩餘' -Timeout 8", "wait -Ms 300", "ocr -Rect '1050,950,350,80'")
+  $remRect = RectStr 1050 950 350 80
+  $claimWait = @("wait_for -Condition ocr -Text '剩餘' -Timeout 8", "wait -Ms 300", "ocr -Rect '$remRect'")
   $claimOut = ''
   $useSingle = $SingleClaim -or ($lastRem -ge 0 -and $lastRem -lt ($MinWaveplates * 2))
-  if (-not $useSingle) { $claimOut = Invoke-CU (@("click -X 1260 -Y 665") + $claimWait) }
+  if (-not $useSingle) { $claimOut = Invoke-CU (@("click -X $($script:Scr.L + 1260) -Y $($script:Scr.T + 665)") + $claimWait) }
   # 「剩餘」字樣出現 = 已到結算頁（已領到）；數字另外讀，讀不到不代表沒領到，不能再點單倍
   if ($claimOut -notmatch '剩\s*餘') {
-    $claimOut = Invoke-CU (@("click -X 640 -Y 665") + $claimWait)
+    $claimOut = Invoke-CU (@("click -X $($script:Scr.L + 640) -Y $($script:Scr.T + 665)") + $claimWait)
   }
 
   $rem = Get-Remaining $claimOut
   if ($rem -lt 0) {
     # 讀不到剩餘體力 = 無法確認是否領到／是否在結算頁 → 等一下再讀一次，仍不行就停，不盲目按再次挑戰
-    $again = Invoke-CU @("wait -Ms 1000", "ocr -Rect '1050,950,350,80'")
+    $again = Invoke-CU @("wait -Ms 1000", "ocr -Rect '$remRect'")
     $rem = Get-Remaining $again
     if ($rem -lt 0 -and ($claimOut + $again) -match '剩\s*餘' -and (Test-RedRemaining)) {
       # 結算頁已出現、數字是紅色（= 不足以再打一輪；實測紅色「0」OCR 完全讀不到）→ 視為 0
@@ -565,19 +583,20 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
   if ($rem -lt $MinWaveplates -or $round -eq $MaxRounds) {
     Write-Host "  Done ($rem waveplates left). Exiting domain..."
     Write-RoundTime $round
-    $null = Invoke-CU @("click -X 709 -Y 922", "wait -Ms 5000", "screenshot -Scale 0.5 -Jpeg")
+    $null = Invoke-CU @("click -X $($script:Scr.L + 709) -Y $($script:Scr.T + 922)", "wait -Ms 5000", "screenshot -Scale 0.5 -Jpeg")
     Write-Host "  Total $([math]::Round(((Get-Date) - $script:StartTime).TotalSeconds, 1))s"
     Exit-Script 0 "DONE ($round rounds, $rem waveplates left)"
   } else {
     # Ensure Continuous Challenge Mode toggle (1465, 928) is OFF before clicking Retry
-    $pxOut = Invoke-CU @("pixel -X 1465 -Y 928")
-    if ($pxOut -match '1465,928\s+([0-9A-Fa-f]{6})') {
+    $ccX = $script:Scr.L + 1465; $ccY = $script:Scr.T + 928
+    $pxOut = Invoke-CU @("pixel -X $ccX -Y $ccY")
+    if ($pxOut -match ([regex]::Escape("$ccX,$ccY") + '\s+([0-9A-Fa-f]{6})')) {
       $hex = $Matches[1]
       $r = [Convert]::ToInt32($hex.Substring(0,2), 16)
       $g = [Convert]::ToInt32($hex.Substring(2,2), 16)
       if ($g -gt 140 -and $g -gt ($r + 30)) {
         Write-Host "  Turning OFF Continuous Challenge Mode..."
-        $null = Invoke-CU @("click -X 1465 -Y 928", "wait -Ms 400")
+        $null = Invoke-CU @("click -X $ccX -Y $ccY", "wait -Ms 400")
       }
     }
     Set-Phase 'retry'

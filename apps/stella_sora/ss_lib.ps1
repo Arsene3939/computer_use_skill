@@ -10,7 +10,10 @@
 $ErrorActionPreference = 'Stop'
 $script:SS_Root   = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $script:SS_Runner = Join-Path $SS_Root 'run_in_session1.ps1'
-$script:SS_LdDir  = if ($env:LDPLAYER_DIR) { $env:LDPLAYER_DIR } else { 'C:\LDPlayer\LDPlayer9' }
+$script:SS_LdDir  = if ($env:LDPLAYER_DIR) { $env:LDPLAYER_DIR } else {
+  @('C:\LDPlayer\LDPlayer9', 'F:\LDPlayer\LDPlayer9', 'D:\LDPlayer\LDPlayer9') | Where-Object { Test-Path (Join-Path $_ 'ldconsole.exe') } | Select-Object -First 1
+}
+if (-not $script:SS_LdDir) { $script:SS_LdDir = 'C:\LDPlayer\LDPlayer9' }
 if (-not $SS_Lang) { $script:SS_Lang = @{ 0 = 'ja'; 1 = '' } }
 $script:SS_Names  = @{ 0 = 'JP'; 1 = 'TW' }
 $script:SS_Res    = @{}

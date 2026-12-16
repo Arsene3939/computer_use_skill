@@ -32,13 +32,19 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
   (`{ts, five_hour:{used_percentage,resets_at}, seven_day:{...}}`, mapping your windows to the closest ones),
   test it, then add your entry below. If no reliable source exists, add an entry saying so (usage = N/A).
   - Claude Code: `statusline_usage.ps1` as `statusLine` in `~/.claude/settings.json`.
+  - Antigravity (`agy`): `agy_usage.ps1` queries `agy usage --json` and writes `state\usage.json` (auto-called by `task_timer.ps1` on `-Start`/`-End`/`-Report` whenever `ANTIGRAVITY_*` env vars are present; converts `remaining_fraction` to `used_percentage`, auto-selects the active model group from `settings.json`, and records all groups so cross-group consumption is reported too; override with `-Source agy|file` or `-Group <name>`).
 
 ## Fast loop
 - **Batch** several steps in one call (stops at the first error, prints ms per step):
   `run_in_session1.ps1 -Batch "click_text -Text '確認'" "wait_stable -Ms 600" "ocr"`
 - Prefer **text over images**: `ocr` / `click_text` / `wait_for -Condition ocr` instead of screenshot + guess.
 - Wait on **events, not sleeps**: `wait_for ...`, `wait_change`, `wait_stable`, `wait_pixel`.
-- **Isolate screenshot-heavy phases in subagents**: delegate multi-step segments sequentially (never in parallel — shared desktop/input) so screenshots stay in the subagent's context and only a brief text state/result returns.
+- **Isolate screenshot-heavy phases in subagents**: delegate multi-step segments so screenshots stay in the subagent's context and only a brief text state/result returns.
+  - **Multi-app / multi-subagent concurrency**:
+    - **Sequential (must NOT run in parallel)**: phases of the same app, or multiple apps that share the **same display's visual capture** or both need **continuous foreground focus / `SendInput`** (e.g., two 3D games fighting on the same monitor).
+    - **Parallel (safe with isolation)**: multiple subagents MAY run concurrently when their channels do not conflict — each must pass a distinct `-AgentId <id>` (for snapshot isolation and optional `__lease -Display <d>`):
+      1. **Independent non-GUI / headless input channels** alongside a foreground GUI app — e.g., Android emulator automation via `ld.exe input tap` + `screencap` (`apps\stella_sora` with `--no-sync` / `ss_lib.ps1` / `daily_helper.ps1` / `run_rescue_ld.ps1`), or headless UIA actions (`uia_invoke`/`uia_set_value`/`uia_toggle`). Keep background emulator windows behind the active foreground game (`HWND_BOTTOM`, no focus steal).
+      2. **Distinct displays** where at most one app requires continuous keyboard/mouse capture and the other only uses read-only waits/OCR, headless UIA, or brief serialized clicks via the daemon's FIFO input queue (`-Display <d> -AgentId <id>`).
 - Standard apps: `snapshot -Window "<title>"` -> act by `-Label n` / `-Name`.
 
 ## Actions
@@ -111,6 +117,6 @@ and record the change here in the actions table. `cu_native.cs` changes need `ru
 
 ## Files
 `computer_use.ps1`, `cu_native.cs`, `run_in_session1.ps1` (client), `cu_daemon.ps1` (Session-1 server),
-`task_timer.ps1` + `statusline_usage.ps1` (wrap-up report),
+`task_timer.ps1` + `statusline_usage.ps1` + `agy_usage.ps1` (wrap-up report),
 `apps\` (app-specific guides & scripts), `local\preference.md` (gitignored personal preferences),
 `bin\`, `state\`, `screenshots\`, `tests\`.

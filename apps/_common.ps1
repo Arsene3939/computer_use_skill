@@ -28,7 +28,7 @@ function Write-CUHeartbeat([string]$HeartbeatFile, [string]$ScriptName, [datetim
   } catch {}
 }
 
-function Invoke-CUBatch([string]$RunnerPath, [string[]]$Batch, [string]$RepoRoot = '', [int]$MaxRetries = 2) {
+function Invoke-CUBatch([string]$RunnerPath, [string[]]$Batch, [string]$RepoRoot = '', [int]$MaxRetries = 2, [string]$Display = '') {
   if ($RepoRoot -and (Test-CUAborted $RepoRoot)) {
     throw 'ABORTED_BY_USER: emergency abort active (see state\abort_event.json)'
   }
@@ -37,7 +37,11 @@ function Invoke-CUBatch([string]$RunnerPath, [string[]]$Batch, [string]$RepoRoot
   while ($true) {
     $attempt++
     try {
-      $out = & $RunnerPath -Batch @Batch 2>&1
+      if ($Display) {
+        $out = & $RunnerPath -Display $Display -Batch @Batch 2>&1
+      } else {
+        $out = & $RunnerPath -Batch @Batch 2>&1
+      }
       $text = ($out -join "`n")
     } catch {
       $text = "ERROR: $_"

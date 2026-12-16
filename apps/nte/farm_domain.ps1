@@ -12,7 +12,9 @@
   [int]$PitchUp = 4000,
   # 防卡死：單次找寶箱的時間上限（秒，需小於「挑戰成功」後約 2–3 分的時限）、整支腳本的時間上限（分）
   [int]$NavTimeoutSec = 140,
-  [int]$MaxTotalMinutes = 30
+  [int]$MaxTotalMinutes = 30,
+  # 目標螢幕：primary（預設）或 1 / secondary 等（與 computer_use.ps1 -Display 相同）
+  [string]$Display = 'primary'
 )
 
 # 異象界域多輪自動刷：戰鬥 → 依畫面寶箱標記（粉紅角菱形＋Nm）自動找寶箱 → 領紀念品 → 再次挑戰。
@@ -39,7 +41,7 @@ Write-Heartbeat 'startup' 'running'
 function Invoke-CU([string[]]$Batch) {
   # 直接在本程序呼叫 client（每次 ~50 ms），並支援 daemon 重啟退避重試與緊急中止偵測
   try {
-    return (Invoke-CUBatch $runner $Batch $script:RepoRoot 2)
+    return (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $Display)
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
     return "ERROR: $($_.Exception.Message)"
@@ -75,15 +77,27 @@ function Register-Turn([int]$u) {
 }
 # ---------- 自動找領獎點 ----------
 
-function Get-PrimaryRect {
+function Get-TargetRect {
   $out = Invoke-CU @("screen_size")
-  foreach ($ln in ($out -split "`n")) {
+  $lines = $out -split "`n"
+  $targetIdx = -1
+  foreach ($ln in $lines) {
+    if ($ln -match 'target\s*\([^)]*\):\s*display\s+(\d+)') { $targetIdx = [int]$Matches[1]; break }
+  }
+  foreach ($ln in $lines) {
+    if ($targetIdx -ge 0 -and $ln -match "^\s*display\s+$targetIdx\b.*:\s*\((-?\d+),(-?\d+)\)-\((-?\d+),(-?\d+)\)") {
+      return @{ L = [int]$Matches[1]; T = [int]$Matches[2]; R = [int]$Matches[3]; B = [int]$Matches[4] }
+    }
+  }
+  foreach ($ln in $lines) {
     if ($ln -match '\[primary\]:\s*\((-?\d+),(-?\d+)\)-\((-?\d+),(-?\d+)\)') {
       return @{ L = [int]$Matches[1]; T = [int]$Matches[2]; R = [int]$Matches[3]; B = [int]$Matches[4] }
     }
   }
   return @{ L = 0; T = 0; R = 1920; B = 1080 }
 }
+$script:Scr = Get-TargetRect
+function RectStr([int]$x, [int]$y, [int]$w, [int]$h) { return "$($script:Scr.L + $x),$($script:Scr.T + $y),$w,$h" }
 
 
 . (Join-Path $PSScriptRoot 'marker_finder.ps1')   # 寶箱標記（粉紅角菱形）像素偵測＋距離字 OCR
@@ -149,7 +163,7 @@ function Reset-Pitch {
 }
 
 function Find-And-Open-Reward {
-  $scr = Get-PrimaryRect
+  $scr = Get-TargetRect
   $cx = [int](($scr.L + $scr.R) / 2)
   $cy = [int](($scr.T + $scr.B) / 2)
   $width = $scr.R - $scr.L
@@ -318,8 +332,9 @@ function Find-And-Open-Reward {
 
 # 點「再次挑戰」並確認真的開始下一輪（出現「剩餘敵人數」）；失敗即結束，避免在錯誤畫面空轉
 function Invoke-Retry {
-  Write-Host "  Clicking Retry (1189, 932)..."
-  $out = Invoke-CU @("activate -Text NTE", "click -X 1189 -Y 932", "wait_for -Condition ocr -Text '剩餘敵人數' -Timeout 30")
+  $rx = $script:Scr.L + 1189; $ry = $script:Scr.T + 932
+  Write-Host "  Clicking Retry ($rx, $ry)..."
+  $out = Invoke-CU @("activate -Text NTE", "click -X $rx -Y $ry", "wait_for -Condition ocr -Text '剩餘敵人數' -Timeout 30")
   if ($out -notmatch 'OK:') { Exit-Script 4 'RETRY_FAILED' }
 }
 
@@ -327,7 +342,7 @@ Assert-Healthy
 if ($StartWithRetry) { Invoke-Retry }
 
 # 戰鬥段尾的 OCR：左上任務欄 + 上方「挑戰成功」橫幅
-$script:CombatOcr = @("ocr -Rect '0,250,400,150'", "ocr -Rect '560,170,800,140'")
+$script:CombatOcr = @("ocr -Rect '$(RectStr 0 250 400 150)'", "ocr -Rect '$(RectStr 560 170 800 140)'")
 function Get-NteCombatState([string]$out) {
   $txt = (($out -split "`n" | Where-Object { $_ -match '^\s*"' }) -join ' ') -replace '\s', ''
   if ($txt -match '領取紀念品|領取獎勵|挑戰成功|紀念品') { return 'ended' }
@@ -354,8 +369,8 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
 
     $ms = 0
     while ($ms -lt 5500) {
-      $x = $rng.Next(945, 975)
-      $y = $rng.Next(525, 555)
+      $x = $script:Scr.L + $rng.Next(945, 975)
+      $y = $script:Scr.T + $rng.Next(525, 555)
       $cmds += "click -X $x -Y $y"
       $w = if ($rng.Next(10) -eq 0) { $rng.Next(320, 480) } else { $rng.Next(150, 260) }
       $cmds += "wait -Ms $w"
@@ -392,26 +407,30 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
   # Prefer Double Claim (80 stamina) at (1264, 700), fallback to Single Claim (40) at (780, 700)
   # 體力 40–79 時按雙倍會跳「請選擇補充方式」(備用本性像素補充) → 已知體力不足 80 直接按單倍；
   # 未知時若跳出補充窗，按「取消」(650,922) 回領獎窗再按單倍（絕不按「使用」）。
+  $remRect = RectStr 1050 800 400 120
+  $suppRect = RectStr 300 100 1400 200
+  $singleX = $script:Scr.L + 780; $doubleX = $script:Scr.L + 1264; $claimY = $script:Scr.T + 700
+  $cancelX = $script:Scr.L + 650; $cancelY = $script:Scr.T + 922
   if ($script:LastStamina -ge 0 -and $script:LastStamina -lt 80) {
-    $claimOut = Invoke-CU @("click -X 780 -Y 700", "wait -Ms 1500", "ocr -Rect '1050,800,400,120'")
+    $claimOut = Invoke-CU @("click -X $singleX -Y $claimY", "wait -Ms 1500", "ocr -Rect '$remRect'")
   } else {
-    $claimOut = Invoke-CU @("click -X 1264 -Y 700", "wait -Ms 1500", "ocr -Rect '1050,800,400,120'")
+    $claimOut = Invoke-CU @("click -X $doubleX -Y $claimY", "wait -Ms 1500", "ocr -Rect '$remRect'")
     if ($claimOut -notmatch '(\d+)\s*/\s*240') {
-      $chk = Invoke-CU @("ocr -Rect '300,100,1400,200'")
+      $chk = Invoke-CU @("ocr -Rect '$suppRect'")
       if ($chk -match '補\s*充\s*方\s*式') {
-        $claimOut = Invoke-CU @("click -X 650 -Y 922", "wait -Ms 1200", "click -X 780 -Y 700", "wait -Ms 1500", "ocr -Rect '1050,800,400,120'")
+        $claimOut = Invoke-CU @("click -X $cancelX -Y $cancelY", "wait -Ms 1200", "click -X $singleX -Y $claimY", "wait -Ms 1500", "ocr -Rect '$remRect'")
       }
     }
   }
   if ($claimOut -match '領\s*取\s*獎\s*勵') {
-    $claimOut = Invoke-CU @("click -X 780 -Y 700", "wait -Ms 1500", "ocr -Rect '1050,800,400,120'")
+    $claimOut = Invoke-CU @("click -X $singleX -Y $claimY", "wait -Ms 1500", "ocr -Rect '$remRect'")
   }
 
   $rem = -1
   if ($claimOut -match '(\d+)\s*/\s*240') { $rem = [int]$Matches[1] }
   if ($rem -lt 0) {
     # 讀不到剩餘體力 = 無法確認是否領到／是否在結算頁 → 再讀一次，仍不行就停，不盲目按再次挑戰
-    $again = Invoke-CU @("wait -Ms 1500", "ocr -Rect '1050,800,400,120'")
+    $again = Invoke-CU @("wait -Ms 1500", "ocr -Rect '$remRect'")
     if ($again -match '(\d+)\s*/\s*240') { $rem = [int]$Matches[1] } else { Exit-Script 7 "CLAIM_UNVERIFIED (round $round)" }
   }
   Write-Host "  Claimed! Remaining stamina: $rem / 240"
@@ -419,7 +438,7 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
 
   if ($rem -lt 40 -or $round -eq $MaxRounds) {
     Write-Host "  Done ($rem stamina left). Exiting domain..."
-    $null = Invoke-CU @("click -X 728 -Y 932", "wait -Ms 4000", "screenshot -Scale 0.5 -Jpeg")
+    $null = Invoke-CU @("click -X $($script:Scr.L + 728) -Y $($script:Scr.T + 932)", "wait -Ms 4000", "screenshot -Scale 0.5 -Jpeg")
     Exit-Script 0 "DONE ($round rounds, $rem stamina left)"
   } else {
     Invoke-Retry
