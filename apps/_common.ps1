@@ -35,6 +35,24 @@ function Write-CUHeartbeat([string]$HeartbeatFile, [string]$ScriptName, [datetim
   } catch {}
 }
 
+function Get-CULeaseConfig([string]$RepoRoot) {
+  $ttl = 90
+  $renew = 20
+  if ($RepoRoot) {
+    $loader = Join-Path $RepoRoot 'cu_config.ps1'
+    if (Test-Path -LiteralPath $loader) {
+      try {
+        . $loader
+        $c = Get-CUConfig $RepoRoot
+        if ($c.display_lease.ttl_sec -and [int]$c.display_lease.ttl_sec -ge 15) { $ttl = [int]$c.display_lease.ttl_sec }
+        if ($c.display_lease.renew_interval_sec -and [int]$c.display_lease.renew_interval_sec -ge 5) { $renew = [int]$c.display_lease.renew_interval_sec }
+      } catch {}
+    }
+  }
+  $renew = [Math]::Min($renew, [Math]::Max(5, [int][Math]::Floor($ttl / 2)))
+  return @{ TtlSec = $ttl; RenewIntervalSec = $renew }
+}
+
 function Enter-CUScriptSession(
   [string]$RunnerPath,
   [string]$AgentId,

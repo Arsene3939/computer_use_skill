@@ -4,7 +4,7 @@
   Eyes  : screenshot (grid) / snapshot (UI Automation element list + numbered Set-of-Mark boxes)
   Hands : SendInput mouse & keyboard with real move events (reliable in WinUI apps such as the new Paint)
   Headless: uia_invoke / uia_set_value / uia_toggle (UI Automation patterns without moving cursor or stealing focus)
-  Safety: UserPreempt 0.5s (500ms) physical mouse/keyboard preempt lock, per-display snapshot isolation, and display coordinate fence.
+  Safety: UserPreempt 1.5s (1500ms) physical mouse/keyboard preempt lock, per-display snapshot isolation, and display coordinate fence.
 
 .EXAMPLES
   .\computer_use.ps1 snapshot                         # annotated screenshot + element list (labels)
@@ -97,6 +97,22 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Action -in @('ocr', 'ocr_status', 'click_text', 'wait_for')) {
+  $cuCfgLoader = Join-Path $PSScriptRoot 'cu_config.ps1'
+  if (Test-Path -LiteralPath $cuCfgLoader) {
+    try {
+      . $cuCfgLoader
+      $cuCfg = Get-CUConfig $PSScriptRoot
+      if (-not $PSBoundParameters.ContainsKey('OcrEngine') -and $cuCfg.ocr.engine) {
+        $eng = "$($cuCfg.ocr.engine)".ToLower()
+        if ($eng -in @('auto', 'oneocr', 'rapidocr', 'windows_ocr')) { $OcrEngine = $eng }
+      }
+      if (-not $PSBoundParameters.ContainsKey('OcrTimeoutMs') -and $cuCfg.ocr.timeout_ms -and [int]$cuCfg.ocr.timeout_ms -ge 1000) {
+        $OcrTimeoutMs = [int]$cuCfg.ocr.timeout_ms
+      }
+    } catch {}
+  }
+}
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
 # ---------- load native layer (compile once, cache DLL) ----------

@@ -41,12 +41,13 @@ function Write-Heartbeat([string]$step, [string]$status = 'running', [string]$de
 Write-Heartbeat 'startup' 'running'
 
 if (-not $AgentId) { $AgentId = 'nte_farm_' + $PID }
+$script:LeaseCfg = Get-CULeaseConfig $script:RepoRoot
 $script:LeaseHeld = $false
 
 function Invoke-LeaseRenew {
   if (-not $script:LeaseHeld) { return }
   try {
-    Renew-CUScriptSession $runner $AgentId $Display 90 20
+    Renew-CUScriptSession $runner $AgentId $Display $script:LeaseCfg.TtlSec $script:LeaseCfg.RenewIntervalSec
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
     if ($_.Exception.Message -like '*DISPLAY_LEASE_CONFLICT*') { $script:LeaseHeld = $false; Exit-Script 5 'DISPLAY_LEASE_LOST' }
@@ -369,7 +370,7 @@ Assert-Healthy
 try {
   Write-Heartbeat 'acquire_lease' 'waiting' "display=$Display agent=$AgentId"
   $leaseWaitSec = [math]::Max(60, $MaxTotalMinutes * 60)
-  $null = Enter-CUScriptSession $runner $AgentId $Display 'NTE' $script:RepoRoot 90 $leaseWaitSec {
+  $null = Enter-CUScriptSession $runner $AgentId $Display 'NTE' $script:RepoRoot $script:LeaseCfg.TtlSec $leaseWaitSec {
     Write-Heartbeat 'acquire_lease' 'waiting' "display=$Display waiting_for_other_game"
   }
   $script:LeaseHeld = $true
