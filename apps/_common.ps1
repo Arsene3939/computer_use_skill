@@ -5,6 +5,7 @@
 #   - Enter-CUScriptSession / Renew-CUScriptSession / Exit-CUScriptSession:
 #       script-level atomic Display Lease locking with queue wait, auto-renew, and foreground handoff
 #       so multiple games can safely interleave/queue on the same monitor (or run in parallel across monitors)
+#   - Add-CUAutoActivate: prepends 'activate -Text <win>' to write/input batches that lack a leading activate
 #   - Invoke-CUBatch: batch runner with -Display/-AgentId propagation, immediate ABORTED_BY_USER detection,
 #       and transient daemon-restart backoff retry
 
@@ -32,6 +33,24 @@ function Write-CUHeartbeat([string]$HeartbeatFile, [string]$ScriptName, [datetim
     } | ConvertTo-Json -Compress | Set-Content -Path $tmp -Encoding UTF8
     Move-Item -Path $tmp -Destination $HeartbeatFile -Force
   } catch {}
+}
+
+function Get-CULeaseConfig([string]$RepoRoot) {
+  $ttl = 90
+  $renew = 20
+  if ($RepoRoot) {
+    $loader = Join-Path $RepoRoot 'cu_config.ps1'
+    if (Test-Path -LiteralPath $loader) {
+      try {
+        . $loader
+        $c = Get-CUConfig $RepoRoot
+        if ($c.display_lease.ttl_sec -and [int]$c.display_lease.ttl_sec -ge 15) { $ttl = [int]$c.display_lease.ttl_sec }
+        if ($c.display_lease.renew_interval_sec -and [int]$c.display_lease.renew_interval_sec -ge 5) { $renew = [int]$c.display_lease.renew_interval_sec }
+      } catch {}
+    }
+  }
+  $renew = [Math]::Min($renew, [Math]::Max(5, [int][Math]::Floor($ttl / 2)))
+  return @{ TtlSec = $ttl; RenewIntervalSec = $renew }
 }
 
 function Enter-CUScriptSession(
@@ -134,6 +153,21 @@ function Exit-CUScriptSession(
   $qAgent = $AgentId -replace "'", "''"
   $qDisp = $Display -replace "'", "''"
   try { $null = & $RunnerPath -Batch "__release -Agent '$qAgent' -Display '$qDisp'" 2>&1 } catch {}
+}
+
+function Add-CUAutoActivate([string[]]$Batch, [string]$WindowQuery) {
+  if (-not $Batch -or $Batch.Count -eq 0 -or -not $WindowQuery) { return ,$Batch }
+  $hasWrite = $false
+  foreach ($cmd in $Batch) {
+    if ($cmd -match '^\s*activate(\s|$)') { return ,$Batch }
+    if ($cmd -match '^\s*(click|double_click|right_click|click_text|move|move_rel|drag|path|circle|scroll|key|key_hold|type)(\s|$)') {
+      $hasWrite = $true
+      break
+    }
+  }
+  if (-not $hasWrite) { return ,$Batch }
+  $qWin = $WindowQuery -replace "'", "''"
+  return ,(@("activate -Text '$qWin'") + $Batch)
 }
 
 function Invoke-CUBatch(

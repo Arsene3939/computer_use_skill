@@ -47,12 +47,13 @@ function Write-Heartbeat([string]$step, [string]$status = 'running', [string]$de
 Write-Heartbeat 'startup' 'running'
 
 if (-not $AgentId) { $AgentId = 'ww_farm_' + $PID }
+$script:LeaseCfg = Get-CULeaseConfig $script:RepoRoot
 $script:LeaseHeld = $false
 
 function Invoke-LeaseRenew {
   if (-not $script:LeaseHeld) { return }
   try {
-    Renew-CUScriptSession $runner $AgentId $Display 90 20
+    Renew-CUScriptSession $runner $AgentId $Display $script:LeaseCfg.TtlSec $script:LeaseCfg.RenewIntervalSec
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
     if ($_.Exception.Message -like '*DISPLAY_LEASE_CONFLICT*') { $script:LeaseHeld = $false; Exit-Script 5 'DISPLAY_LEASE_LOST' }
@@ -63,6 +64,7 @@ function Invoke-CU([string[]]$Batch) {
   # 直接在本程序呼叫 client（每次 ~50 ms），並支援 daemon 重啟退避重試、Display Lease 續約與緊急中止偵測
   Invoke-LeaseRenew
   try {
+    $Batch = Add-CUAutoActivate $Batch '鳴潮'
     $res = (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $Display $AgentId)
     if ($script:LeaseHeld -and $res -like '*DISPLAY_LEASE_DENIED*') {
       $script:LeaseHeld = $false
@@ -377,7 +379,7 @@ Assert-Healthy
 try {
   Write-Heartbeat 'acquire_lease' 'waiting' "display=$Display agent=$AgentId"
   $leaseWaitSec = [math]::Max(60, $MaxTotalMinutes * 60)
-  $null = Enter-CUScriptSession $runner $AgentId $Display '鳴潮' $script:RepoRoot 90 $leaseWaitSec {
+  $null = Enter-CUScriptSession $runner $AgentId $Display '鳴潮' $script:RepoRoot $script:LeaseCfg.TtlSec $leaseWaitSec {
     Write-Heartbeat 'acquire_lease' 'waiting' "display=$Display waiting_for_other_game"
   }
   $script:LeaseHeld = $true

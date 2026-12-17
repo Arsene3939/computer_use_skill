@@ -57,8 +57,8 @@ exit code：`0` 完成／`2` 找不到領獎點／`3` 遊戲未執行／`4` 開�
   - 提供帶 TTL 的顯式租約指令（`__lock -Agent <id> -TtlSec <n>` / `__unlock`）供跨回合連續操作使用，TTL 到期自動釋放防死鎖。
   - 記錄各螢幕 `lastFocusedHwnd`，寫入前自動還原目標視窗焦點。
 - [x] **OCR 等待加時限**：
-- [x] **使用者輸入最高優先權與 2 秒 Preempt Lock（`CU.UserPreempt`）**：
-  - 以低階 Hook（`WH_MOUSE_LL` + `WH_KEYBOARD_LL`）過濾自身 `SendInput`（`INJECTED` 旗標＋`CU_EXTRA_INFO` 標記），只要偵測到實體滑鼠移動／點擊或鍵盤按鍵，立即暫停正在執行的腳本輸入原語與 daemon `-Batch` 排程，並持有 2 秒滑動 Preempt Lock（含按鍵長按中斷自動放鍵防卡鍵），鎖定釋放後自動接續原操作與排程。
+- [x] **使用者輸入最高優先權與 1.5 秒 Preempt Lock（`CU.UserPreempt`，可透過 `config.json` / `local\config.json` 自訂）**：
+  - 以低階 Hook（`WH_MOUSE_LL` + `WH_KEYBOARD_LL`）預設僅過濾自身 `SendInput`（`CU_EXTRA_INFO` 標記，可透過 `preempt.ignore_external_injected` 切換嚴格實體模式），讓實體鍵鼠、遠端桌面、觸控與外部腳本皆可共用同一個僅擋 CU 的 1.5 秒 Preempt Lock 並觸發緊急中止熱鍵，立即暫停正在執行的腳本輸入原語與 daemon `-Batch` 排程，並持有 1.5 秒滑動 Preempt Lock（含按鍵長按／左鍵拖曳中斷自動放開、即時歸還游標與視窗焦點、pipe 斷線取消殘留 batch 與可選 `max_wait_sec`），鎖定釋放後自動接續原操作與排程。
   - `computer_use.ps1` 與兩支 `marker_finder.ps1` 的 WinRT `task.Wait(-1)` 改為有限等待（如 10 秒），逾時當作讀不到。
 
 #### 減少桌面輸入競爭與架構擴充（搭配方案 A）

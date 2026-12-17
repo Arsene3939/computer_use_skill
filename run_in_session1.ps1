@@ -154,6 +154,16 @@ function ConvertTo-Arg([string]$s) {
 
 # Parse client-level options while preserving full backward compatibility with positional computer_use args.
 $timeoutSec = 60
+$cfgLoader = Join-Path $dir 'cu_config.ps1'
+if (Test-Path -LiteralPath $cfgLoader) {
+  try {
+    . $cfgLoader
+    $cuCfg = Get-CUConfig $dir
+    if ($cuCfg.daemon.read_timeout_sec -and [int]$cuCfg.daemon.read_timeout_sec -ge 5) {
+      $timeoutSec = [int]$cuCfg.daemon.read_timeout_sec
+    }
+  } catch {}
+}
 $clientAgentId = ''
 $clientDisplay = ''
 $clientRestoreCursor = $false

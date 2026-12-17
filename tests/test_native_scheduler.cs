@@ -17,8 +17,6 @@ public class NativeSchedulerTestSuite {
   static void RunScenario(int id, string name, Action body) {
     UserPreempt.ResetForTest();
     DaemonScheduler.ResetForTest();
-    // Scenario timings below are written against a 500ms lock; the shipped default is checked in #55.
-    UserPreempt.LockDurationMs = 500;
     try {
       body();
       _passed++;
@@ -34,43 +32,56 @@ public class NativeSchedulerTestSuite {
     _failed = 0;
 
     // ===== Group 1: User Input Preemption (2s Lock & Physical vs Synthetic Filtering) =====
-    RunScenario(1, "Physical mouse move (> threshold) triggers 500ms lock immediately", delegate () {
-      Assert(UserPreempt.LockDurationMs == 500, "default lock must be 500ms");
-      Assert(!UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 100, 100, 0x1, IntPtr.Zero, 1000), "seed baseline synthetically");
+    RunScenario(1, "Physical mouse move (> threshold) triggers 1500ms lock immediately", delegate () {
+      Assert(UserPreempt.LockDurationMs == 1500, "default lock must be 1500ms");
+      Assert(!UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 100, 100, 0x1, UserPreempt.CU_EXTRA_INFO, 1000), "seed baseline synthetically");
       bool hit = UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 110, 100, 0x0, IntPtr.Zero, 1050);
       Assert(hit, "10px physical move must trigger preempt");
-      Assert(UserPreempt.RemainingLockMsAt(1050) == 500, "lock should be 500ms");
-      Assert(UserPreempt.RemainingLockMsAt(1549) == 1, "lock should still hold at 499ms");
-      Assert(UserPreempt.RemainingLockMsAt(1550) == 0, "lock should release at 500ms");
+      Assert(UserPreempt.RemainingLockMsAt(1050) == 1500, "lock should be 1500ms");
+      Assert(UserPreempt.RemainingLockMsAt(2549) == 1, "lock should still hold at 1499ms");
+      Assert(UserPreempt.RemainingLockMsAt(2550) == 0, "lock should release at 1500ms");
       Assert(UserPreempt.LastSource == "mouse", "source should be mouse");
     });
 
-    RunScenario(2, "Physical mouse click (0px move) triggers 500ms lock immediately", delegate () {
-      UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 200, 200, 0x1, IntPtr.Zero, 1000);
+    RunScenario(2, "Physical mouse click (0px move) triggers 1500ms lock immediately", delegate () {
+      UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 200, 200, 0x1, UserPreempt.CU_EXTRA_INFO, 1000);
       const uint WM_LBUTTONDOWN = 0x0201;
       bool hit = UserPreempt.HandleMouseEvent(WM_LBUTTONDOWN, 200, 200, 0x0, IntPtr.Zero, 1100);
       Assert(hit, "physical click at same coords must trigger preempt");
-      Assert(UserPreempt.RemainingLockMsAt(1100) == 500, "lock should be 500ms");
+      Assert(UserPreempt.RemainingLockMsAt(1100) == 1500, "lock should be 1500ms");
     });
 
-    RunScenario(3, "Physical keyboard press triggers 500ms lock immediately", delegate () {
+    RunScenario(3, "Physical keyboard press triggers 1500ms lock immediately", delegate () {
       const uint WM_KEYDOWN = 0x0100;
       bool hit = UserPreempt.HandleKeyboardEvent(WM_KEYDOWN, 0x41, 0x0, IntPtr.Zero, 2000);
       Assert(hit, "physical keydown must trigger preempt");
-      Assert(UserPreempt.RemainingLockMsAt(2000) == 500, "lock should be 500ms");
+      Assert(UserPreempt.RemainingLockMsAt(2000) == 1500, "lock should be 1500ms");
       Assert(UserPreempt.LastSource == "keyboard", "source should be keyboard");
     });
 
-    RunScenario(4, "Synthetic LLMHF_INJECTED mouse event is ignored", delegate () {
+    RunScenario(4, "External LLMHF_INJECTED mouse triggers preempt by default, ignored when IgnoreExternalInjected=true", delegate () {
+      Assert(!UserPreempt.IgnoreExternalInjected, "IgnoreExternalInjected must default to false");
       bool hit = UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 500, 500, 0x00000001, IntPtr.Zero, 1000);
-      Assert(!hit, "injected mouse must be ignored");
-      Assert(UserPreempt.PreemptCount == 0, "count must stay 0");
+      Assert(hit, "external injected mouse (remote desktop / touch / PyAutoGUI) must trigger preempt by default");
+      Assert(UserPreempt.PreemptCount == 1, "count must be 1");
+
+      UserPreempt.ResetForTest();
+      UserPreempt.IgnoreExternalInjected = true;
+      bool hitStrict = UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 500, 500, 0x00000001, IntPtr.Zero, 1000);
+      Assert(!hitStrict, "external injected mouse must be ignored when IgnoreExternalInjected=true");
+      Assert(UserPreempt.PreemptCount == 0, "count must stay 0 in strict mode");
     });
 
-    RunScenario(5, "Synthetic LLKHF_INJECTED keyboard event is ignored", delegate () {
+    RunScenario(5, "External LLKHF_INJECTED keyboard triggers preempt by default, ignored when IgnoreExternalInjected=true", delegate () {
       bool hit = UserPreempt.HandleKeyboardEvent(0x0100, 0x57, 0x00000010, IntPtr.Zero, 1000);
-      Assert(!hit, "injected keyboard must be ignored");
-      Assert(UserPreempt.PreemptCount == 0, "count must stay 0");
+      Assert(hit, "external injected keyboard must trigger preempt by default");
+      Assert(UserPreempt.PreemptCount == 1, "count must be 1");
+
+      UserPreempt.ResetForTest();
+      UserPreempt.IgnoreExternalInjected = true;
+      bool hitStrict = UserPreempt.HandleKeyboardEvent(0x0100, 0x57, 0x00000010, IntPtr.Zero, 1000);
+      Assert(!hitStrict, "external injected keyboard must be ignored when IgnoreExternalInjected=true");
+      Assert(UserPreempt.PreemptCount == 0, "count must stay 0 in strict mode");
     });
 
     RunScenario(6, "Synthetic CU_EXTRA_INFO tagged mouse & keyboard events are ignored", delegate () {
@@ -80,7 +91,7 @@ public class NativeSchedulerTestSuite {
     });
 
     RunScenario(7, "0px WM_MOUSEMOVE and sub-threshold (1-2px) optical jitter do NOT spuriously trigger", delegate () {
-      UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 300, 300, 0x1, IntPtr.Zero, 1000);
+      UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 300, 300, 0x1, UserPreempt.CU_EXTRA_INFO, 1000);
       Assert(!UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 300, 300, 0x0, IntPtr.Zero, 1010), "0px refresh ignored");
       Assert(!UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 301, 301, 0x0, IntPtr.Zero, 1020), "2px Manhattan jitter ignored");
       Assert(UserPreempt.PreemptCount == 0, "no spurious preempt");
@@ -88,7 +99,7 @@ public class NativeSchedulerTestSuite {
     });
 
     RunScenario(8, "Synthetic move updates cursor baseline so subsequent 0px OS refresh is ignored", delegate () {
-      UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 100, 100, 0x1, IntPtr.Zero, 1000);
+      UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 100, 100, 0x1, UserPreempt.CU_EXTRA_INFO, 1000);
       // Automation glides to (900, 600)
       UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 900, 600, 0x1, UserPreempt.CU_EXTRA_INFO, 1050);
       // OS emits 0px WM_MOUSEMOVE at (900, 600) without INJECTED flag
@@ -96,13 +107,13 @@ public class NativeSchedulerTestSuite {
       Assert(UserPreempt.PreemptCount == 0, "count must stay 0");
     });
 
-    RunScenario(9, "Sliding 0.5s window extends lock on continuous human input", delegate () {
+    RunScenario(9, "Sliding 1.5s window extends lock on continuous human input", delegate () {
       UserPreempt.TriggerPreemptAt("mouse", 1000);
-      Assert(UserPreempt.RemainingLockMsAt(1400) == 100, "100ms left at t=1400");
-      UserPreempt.TriggerPreemptAt("keyboard", 1400);
-      Assert(UserPreempt.RemainingLockMsAt(1400) == 500, "lock extended to 500ms at t=1400");
-      Assert(UserPreempt.RemainingLockMsAt(1899) == 1, "lock still active at t=1899");
-      Assert(UserPreempt.RemainingLockMsAt(1900) == 0, "lock released at t=1900");
+      Assert(UserPreempt.RemainingLockMsAt(2000) == 500, "500ms left at t=2000");
+      UserPreempt.TriggerPreemptAt("keyboard", 2000);
+      Assert(UserPreempt.RemainingLockMsAt(2000) == 1500, "lock extended to 1500ms at t=2000");
+      Assert(UserPreempt.RemainingLockMsAt(3499) == 1, "lock still active at t=3499");
+      Assert(UserPreempt.RemainingLockMsAt(3500) == 0, "lock released at t=3500");
     });
 
     RunScenario(10, "Mid-batch preemption pauses immediately and resumes remaining steps after lock release", delegate () {
@@ -482,14 +493,14 @@ public class NativeSchedulerTestSuite {
       Assert(!UserPreempt.IsPreempted(), "0ms lock never blocks");
     });
 
-    RunScenario(38, "Mouse wheel, right-click, and middle-click trigger 500ms lock at 0px cursor delta", delegate () {
-      UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 500, 500, 0x1, IntPtr.Zero, 1000);
+    RunScenario(38, "Mouse wheel, right-click, and middle-click trigger 1500ms lock at 0px cursor delta", delegate () {
+      UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 500, 500, 0x1, UserPreempt.CU_EXTRA_INFO, 1000);
       uint[] msgs = { 0x020A /*WM_MOUSEWHEEL*/, 0x0204 /*WM_RBUTTONDOWN*/, 0x0207 /*WM_MBUTTONDOWN*/ };
       for (int i = 0; i < msgs.Length; i++) {
-        UserPreempt.ResetForTest(); UserPreempt.LockDurationMs = 500;
-        UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 500, 500, 0x1, IntPtr.Zero, 1000);
+        UserPreempt.ResetForTest();
+        UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 500, 500, 0x1, UserPreempt.CU_EXTRA_INFO, 1000);
         Assert(UserPreempt.HandleMouseEvent(msgs[i], 500, 500, 0x0, IntPtr.Zero, 1100), "msg 0x" + msgs[i].ToString("X") + " must trigger");
-        Assert(UserPreempt.RemainingLockMsAt(1100) == 500, "500ms lock required");
+        Assert(UserPreempt.RemainingLockMsAt(1100) == 1500, "1500ms lock required");
       }
     });
 
@@ -525,10 +536,10 @@ public class NativeSchedulerTestSuite {
       Assert(!string.IsNullOrEmpty(UserPreempt.AbortTimestampUtc), "AbortTimestampUtc must be populated");
     });
 
-    RunScenario(42, "Pressing Backspace alone or Ctrl+Backspace without Alt only triggers 2s preempt, NOT abort", delegate () {
+    RunScenario(42, "Pressing Backspace alone or Ctrl+Backspace without Alt only triggers 1.5s preempt, NOT abort", delegate () {
       UserPreempt.HandleKeyboardEvent(UserPreempt.WM_KEYDOWN, 0x08 /*VK_BACK*/, 0, IntPtr.Zero, 1000);
       Assert(!UserPreempt.IsAborted, "bare Backspace must not abort");
-      Assert(UserPreempt.RemainingLockMsAt(1000) == 500, "bare Backspace triggers 2s preempt");
+      Assert(UserPreempt.RemainingLockMsAt(1000) == 1500, "bare Backspace triggers 1.5s preempt");
 
       UserPreempt.ResetForTest();
       UserPreempt.HandleKeyboardEvent(UserPreempt.WM_KEYDOWN, 0xA2 /*VK_LCONTROL*/, 0, IntPtr.Zero, 1000);
@@ -541,7 +552,7 @@ public class NativeSchedulerTestSuite {
       Assert(!UserPreempt.IsAborted, "Alt+Backspace without Ctrl must not abort");
     });
 
-    RunScenario(43, "Synthetic Ctrl+Alt+Backspace (CU_EXTRA_INFO or LLKHF_INJECTED) is ignored and never aborts", delegate () {
+    RunScenario(43, "Synthetic CU-originated Ctrl+Alt+Backspace (CU_EXTRA_INFO) is ignored and never aborts", delegate () {
       UserPreempt.HandleKeyboardEvent(UserPreempt.WM_KEYDOWN, 0xA2, 0x10 /*LLKHF_INJECTED*/, UserPreempt.CU_EXTRA_INFO, 1000);
       UserPreempt.HandleKeyboardEvent(UserPreempt.WM_SYSKEYDOWN, 0xA4, 0x30, UserPreempt.CU_EXTRA_INFO, 1010);
       UserPreempt.HandleKeyboardEvent(UserPreempt.WM_SYSKEYDOWN, 0x08, 0x30, UserPreempt.CU_EXTRA_INFO, 1020);
@@ -709,14 +720,14 @@ public class NativeSchedulerTestSuite {
       Assert(!DaemonScheduler.RestoreCursorEnabled && !DaemonScheduler.RestoreFocusEnabled, "both flags should toggle off");
     });
 
-    RunScenario(55, "Default 500ms UserPreempt sliding lock extends on continuous input and releases promptly", delegate () {
-      Assert(UserPreempt.DefaultLockDurationMs == 1500, "shipped default lock must be 1500ms");
-      Assert(UserPreempt.LockDurationMs == 500, "active lock must default to 500ms");
+    RunScenario(55, "Default 1500ms UserPreempt sliding lock extends on continuous input and releases promptly", delegate () {
+      Assert(UserPreempt.DefaultLockDurationMs == 1500, "default lock must be 1500ms");
+      Assert(UserPreempt.LockDurationMs == 1500, "active lock must default to 1500ms");
       UserPreempt.TriggerPreemptAt("mouse", 1000);
-      Assert(UserPreempt.RemainingLockMsAt(1250) == 250, "250ms left at t=1250");
-      UserPreempt.TriggerPreemptAt("keyboard", 1400);
-      Assert(UserPreempt.RemainingLockMsAt(1400) == 500, "extended to 500ms at t=1400");
-      Assert(UserPreempt.RemainingLockMsAt(1900) == 0, "released cleanly at t=1900");
+      Assert(UserPreempt.RemainingLockMsAt(1750) == 750, "750ms left at t=1750");
+      UserPreempt.TriggerPreemptAt("keyboard", 2000);
+      Assert(UserPreempt.RemainingLockMsAt(2000) == 1500, "extended to 1500ms at t=2000");
+      Assert(UserPreempt.RemainingLockMsAt(3500) == 0, "released cleanly at t=3500");
     });
 
     RunScenario(56, "StatusHud shows distinct 'USER LOCK ... | N QUEUED' label & color when user holds lock with pending batches", delegate () {
@@ -890,7 +901,7 @@ public class NativeSchedulerTestSuite {
       UserPreempt.HandleMouseEvent(0x0200, 250, 350, 0, IntPtr.Zero, now + 50);
       Assert(UserPreempt.PhysicalMouseSeq == 2, "PhysicalMouseSeq should increment to 2 on second physical mouse event");
       // Synthetic injected event (LLMHF_INJECTED = 0x1) must NOT increment PhysicalMouseSeq
-      UserPreempt.HandleMouseEvent(0x0200, 900, 900, 0x1, IntPtr.Zero, now + 80);
+      UserPreempt.HandleMouseEvent(0x0200, 900, 900, 0x1, UserPreempt.CU_EXTRA_INFO, now + 80);
       Assert(UserPreempt.PhysicalMouseSeq == 2, "injected mouse event must not increment PhysicalMouseSeq");
       UserPreempt.ResetForTest();
       Assert(UserPreempt.PhysicalMouseSeq == 0, "ResetForTest should reset PhysicalMouseSeq to 0");
@@ -948,6 +959,121 @@ public class NativeSchedulerTestSuite {
         DaemonScheduler.OnPreemptRestoreCallback = null;
         DaemonScheduler.ClearPreBatchUserContext();
       }
+    });
+
+    // Scenario 65: MaxWaitMs throws TimeoutException(USER_PREEMPT_WAIT_TIMEOUT) on continuous user activity
+    RunScenario(65, "UserPreempt.MaxWaitMs throws USER_PREEMPT_WAIT_TIMEOUT when user stays continuously active", delegate () {
+      UserPreempt.ResetForTest();
+      UserPreempt.LockDurationMs = 500;
+      UserPreempt.MaxWaitMs = 120;
+      UserPreempt.TriggerPreempt("keyboard");
+      bool threwTimeout = false;
+      try {
+        UserPreempt.WaitIfPreempted();
+      } catch (TimeoutException ex) {
+        threwTimeout = ex.Message.IndexOf("USER_PREEMPT_WAIT_TIMEOUT") >= 0;
+      }
+      Assert(threwTimeout, "WaitIfPreempted must throw USER_PREEMPT_WAIT_TIMEOUT when MaxWaitMs exceeded");
+    });
+
+    // Scenario 66: Thread-local heartbeat fires even for 0-arg WaitIfPreempted() inside Native primitives
+    RunScenario(66, "SetThreadWaitHooks fires heartbeats during 0-arg WaitIfPreempted() calls", delegate () {
+      UserPreempt.ResetForTest();
+      UserPreempt.LockDurationMs = 300;
+      int beats = 0;
+      UserPreempt.SetThreadWaitHooks(delegate () { Interlocked.Increment(ref beats); }, 60, null);
+      try {
+        UserPreempt.TriggerPreempt("mouse");
+        bool waited = UserPreempt.WaitIfPreempted();
+        Assert(waited, "must wait while preempted");
+        Assert(Volatile.Read(ref beats) >= 2, "expected >=2 thread-local heartbeats, got " + Volatile.Read(ref beats));
+      } finally {
+        UserPreempt.ClearThreadWaitHooks();
+      }
+    });
+
+    // Scenario 67: Client disconnect hook cancels waiting batch immediately with CLIENT_DISCONNECTED
+    RunScenario(67, "SetThreadWaitHooks isCancelled aborts waiting batch immediately with CLIENT_DISCONNECTED", delegate () {
+      UserPreempt.ResetForTest();
+      UserPreempt.LockDurationMs = 2000;
+      int disconnected = 0;
+      UserPreempt.SetThreadWaitHooks(null, 0, delegate () { return Volatile.Read(ref disconnected) != 0; });
+      try {
+        UserPreempt.TriggerPreempt("mouse");
+        Thread killer = new Thread(delegate () {
+          Thread.Sleep(80);
+          Interlocked.Exchange(ref disconnected, 1);
+        });
+        killer.Start();
+        bool threwDisconnect = false;
+        Stopwatch sw = Stopwatch.StartNew();
+        try {
+          UserPreempt.WaitIfPreempted();
+        } catch (OperationCanceledException ex) {
+          threwDisconnect = ex.Message.IndexOf("CLIENT_DISCONNECTED") >= 0;
+        }
+        sw.Stop();
+        killer.Join(1000);
+        Assert(threwDisconnect, "must throw OperationCanceledException with CLIENT_DISCONNECTED");
+        Assert(sw.ElapsedMilliseconds < 800, "must cancel promptly on disconnect, took " + sw.ElapsedMilliseconds + "ms");
+      } finally {
+        UserPreempt.ClearThreadWaitHooks();
+      }
+    });
+
+    // Scenario 68: EnterInputSection enforces UserPreempt.MaxWaitMs and CLIENT_DISCONNECTED
+    RunScenario(68, "EnterInputSection enforces UserPreempt.MaxWaitMs and CLIENT_DISCONNECTED", delegate () {
+      UserPreempt.ResetForTest();
+      DaemonScheduler.ResetForTest();
+      UserPreempt.LockDurationMs = 1000;
+      UserPreempt.MaxWaitMs = 120;
+      UserPreempt.TriggerPreempt("keyboard");
+      bool threwTimeout = false;
+      try {
+        DaemonScheduler.EnterInputSection("agent1", 5000);
+      } catch (TimeoutException ex) {
+        threwTimeout = ex.Message.IndexOf("USER_PREEMPT_WAIT_TIMEOUT") >= 0;
+      }
+      Assert(threwTimeout, "EnterInputSection must enforce UserPreempt.MaxWaitMs");
+
+      // Now test CLIENT_DISCONNECTED while queued behind another busy worker
+      UserPreempt.ResetForTest();
+      DaemonScheduler.ResetForTest();
+      string holder = DaemonScheduler.EnterInputSection("holder", 1000);
+      int disconnected = 0;
+      bool threwDisconnect = false;
+      Thread waiter = new Thread(delegate () {
+        UserPreempt.SetThreadWaitHooks(null, 0, delegate () { return Volatile.Read(ref disconnected) != 0; });
+        try {
+          DaemonScheduler.EnterInputSection("queued_agent", 5000);
+        } catch (OperationCanceledException ex) {
+          threwDisconnect = ex.Message.IndexOf("CLIENT_DISCONNECTED") >= 0;
+        } finally {
+          UserPreempt.ClearThreadWaitHooks();
+        }
+      });
+      waiter.Start();
+      Thread.Sleep(80);
+      Interlocked.Exchange(ref disconnected, 1);
+      Assert(waiter.Join(1000), "queued waiter must exit promptly on CLIENT_DISCONNECTED");
+      DaemonScheduler.ExitInputSection(holder);
+      Assert(threwDisconnect, "EnterInputSection must throw CLIENT_DISCONNECTED when client disconnects in queue");
+    });
+
+    // Scenario 69: External injected Emergency Abort Hotkey works by default; CU_EXTRA_INFO never triggers abort
+    RunScenario(69, "External injected Ctrl+Alt+Backspace triggers Emergency Abort by default; strict mode ignores it", delegate () {
+      UserPreempt.HandleKeyboardEvent(UserPreempt.WM_KEYDOWN, 0xA2, 0x10 /*LLKHF_INJECTED*/, IntPtr.Zero, 1000);
+      UserPreempt.HandleKeyboardEvent(UserPreempt.WM_SYSKEYDOWN, 0xA4, 0x30, IntPtr.Zero, 1010);
+      UserPreempt.HandleKeyboardEvent(UserPreempt.WM_SYSKEYDOWN, 0x08, 0x30, IntPtr.Zero, 1020);
+      Assert(UserPreempt.IsAborted, "external injected Ctrl+Alt+Backspace (e.g. remote desktop) must abort by default");
+
+      UserPreempt.ResetForTest();
+      UserPreempt.IgnoreExternalInjected = true;
+      UserPreempt.HandleKeyboardEvent(UserPreempt.WM_KEYDOWN, 0xA2, 0x10, IntPtr.Zero, 1000);
+      UserPreempt.HandleKeyboardEvent(UserPreempt.WM_SYSKEYDOWN, 0xA4, 0x30, IntPtr.Zero, 1010);
+      UserPreempt.HandleKeyboardEvent(UserPreempt.WM_SYSKEYDOWN, 0x08, 0x30, IntPtr.Zero, 1020);
+      Assert(!UserPreempt.IsAborted, "external injected abort must be ignored when IgnoreExternalInjected=true");
+      Assert(UserPreempt.PreemptCount == 0, "count must stay 0 in strict mode");
     });
 
     Console.WriteLine(string.Format("\nSUMMARY: {0} passed, {1} failed (total {2})", _passed, _failed, _passed + _failed));

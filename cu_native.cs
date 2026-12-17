@@ -13,10 +13,11 @@ namespace CU {
 
 // Global physical user-input preemption monitor (WH_MOUSE_LL + WH_KEYBOARD_LL) + Emergency Abort Hotkey.
 // - Physical human mouse movement/clicks or keyboard presses immediately pause all automation
-//   (running scripts, input primitives, and daemon batch schedules) and hold a 0.5-second (500ms) preempt lock.
+//   (running scripts, input primitives, and daemon batch schedules) and hold a 1.5-second (1500ms) preempt lock.
 // - Pressing the Emergency Abort Hotkey (default: Ctrl+Alt+Backspace) immediately ABORTS all active and
 //   queued automation operations, releases held keys/buttons, and notifies callers/managing agents.
-// - Synthetic SendInput events (flagged INJECTED or tagged CU_EXTRA_INFO) and 0-2px mouse jitter are ignored.
+// - CU self-originated SendInput events (tagged CU_EXTRA_INFO) and 0-2px mouse jitter are always ignored;
+//   external INJECTED events (remote desktop, touch/pen, other scripts) trigger preempt by default unless IgnoreExternalInjected=true.
 public static class UserPreempt {
   public const int DefaultLockDurationMs = 1500;
   public const int DefaultMouseMoveThresholdPx = 3;
@@ -85,7 +86,12 @@ public static class UserPreempt {
   static readonly object _startLock = new object();
 
   static int _lockDurationMs = DefaultLockDurationMs;
+  static int _maxWaitMs = 0;
+  [ThreadStatic] static Action _threadOnHeartbeat;
+  [ThreadStatic] static int _threadHeartbeatIntervalMs;
+  [ThreadStatic] static Func<bool> _threadIsCancelled;
   static int _mouseMoveThresholdPx = DefaultMouseMoveThresholdPx;
+  static volatile bool _ignoreExternalInjected = false;
   static long _preemptUntilMs = 0;
   static long _preemptCount = 0;
   static int _waitingCount = 0;
@@ -137,6 +143,34 @@ public static class UserPreempt {
   public static int MouseMoveThresholdPx {
     get { return Volatile.Read(ref _mouseMoveThresholdPx); }
     set { Volatile.Write(ref _mouseMoveThresholdPx, Math.Max(1, value)); }
+  }
+  public static int MaxWaitMs {
+    get { return Volatile.Read(ref _maxWaitMs); }
+    set { Volatile.Write(ref _maxWaitMs, Math.Max(0, value)); }
+  }
+  public static bool IgnoreExternalInjected {
+    get { return _ignoreExternalInjected; }
+    set { _ignoreExternalInjected = value; }
+  }
+  public static void SetThreadWaitHooks(Action onHeartbeat, int heartbeatIntervalMs, Func<bool> isCancelled) {
+    _threadOnHeartbeat = onHeartbeat;
+    _threadHeartbeatIntervalMs = heartbeatIntervalMs;
+    _threadIsCancelled = isCancelled;
+  }
+  public static void ClearThreadWaitHooks() {
+    _threadOnHeartbeat = null;
+    _threadHeartbeatIntervalMs = 0;
+    _threadIsCancelled = null;
+  }
+  public static void ThrowIfClientDisconnected() {
+    Func<bool> cancelCheck = _threadIsCancelled;
+    if (cancelCheck != null) {
+      bool cancelled = false;
+      try { cancelled = cancelCheck(); } catch { }
+      if (cancelled) {
+        throw new OperationCanceledException("CLIENT_DISCONNECTED: client pipe closed while waiting");
+      }
+    }
   }
   public static bool Enabled {
     get { return _enabled; }
@@ -218,11 +252,13 @@ public static class UserPreempt {
   }
 
   public static bool IsSyntheticMouse(uint flags, IntPtr extraInfo) {
-    return (flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0 || extraInfo == CU_EXTRA_INFO;
+    if (extraInfo == CU_EXTRA_INFO) return true;
+    return _ignoreExternalInjected && (flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0;
   }
 
   public static bool IsSyntheticKeyboard(uint flags, IntPtr extraInfo) {
-    return (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0 || extraInfo == CU_EXTRA_INFO;
+    if (extraInfo == CU_EXTRA_INFO) return true;
+    return _ignoreExternalInjected && (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0;
   }
 
   public static bool HandleMouseEvent(uint msg, int x, int y, uint flags, IntPtr extraInfo, long nowMs) {
@@ -307,6 +343,9 @@ public static class UserPreempt {
     _lastSource = "";
     Volatile.Write(ref _lockDurationMs, DefaultLockDurationMs);
     Volatile.Write(ref _mouseMoveThresholdPx, DefaultMouseMoveThresholdPx);
+    Volatile.Write(ref _maxWaitMs, 0);
+    _ignoreExternalInjected = false;
+    ClearThreadWaitHooks();
     _enabled = true;
     _aborted = false;
     _abortReason = "";
@@ -336,7 +375,7 @@ public static class UserPreempt {
     return RemainingLockMs() > 0;
   }
 
-  // Blocks until the 2-second user preempt lock is released. Throws immediately if user triggered Emergency Abort.
+  // Blocks until the user preempt lock is released. Throws on Emergency Abort, client disconnect, or MaxWaitMs expiry.
   public static bool WaitIfPreempted() {
     return WaitIfPreempted(-1, null, 0);
   }
@@ -348,6 +387,10 @@ public static class UserPreempt {
   public static bool WaitIfPreempted(int maxWaitMs, Action onHeartbeat, int heartbeatIntervalMs) {
     ThrowIfAborted();
     if (!_enabled) return false;
+    Action effectiveBeat = onHeartbeat != null ? onHeartbeat : _threadOnHeartbeat;
+    int effectiveBeatMs = onHeartbeat != null ? heartbeatIntervalMs : _threadHeartbeatIntervalMs;
+    Func<bool> cancelCheck = _threadIsCancelled;
+    int cfgMaxWait = (maxWaitMs < 0) ? Volatile.Read(ref _maxWaitMs) : 0;
     long start = NowMs();
     long lastBeat = start;
     bool waited = false;
@@ -355,6 +398,13 @@ public static class UserPreempt {
     try {
       while (true) {
         ThrowIfAborted();
+        if (cancelCheck != null) {
+          bool cancelled = false;
+          try { cancelled = cancelCheck(); } catch { }
+          if (cancelled) {
+            throw new OperationCanceledException("CLIENT_DISCONNECTED: client pipe closed while waiting on user preemption");
+          }
+        }
         long now = NowMs();
         long rem = RemainingLockMsAt(now);
         if (rem <= 0) {
@@ -368,14 +418,20 @@ public static class UserPreempt {
           counted = true;
         }
         waited = true;
-        if (onHeartbeat != null && heartbeatIntervalMs > 0 && (now - lastBeat) >= heartbeatIntervalMs) {
+        if (effectiveBeat != null && effectiveBeatMs > 0 && (now - lastBeat) >= effectiveBeatMs) {
           lastBeat = now;
-          try { onHeartbeat(); } catch { }
+          try { effectiveBeat(); } catch { }
         }
         int sleepMs = (int)Math.Min(50L, rem);
         if (maxWaitMs >= 0) {
           long left = maxWaitMs - (now - start);
           if (left <= 0) return waited;
+          if (sleepMs > left) sleepMs = (int)left;
+        } else if (cfgMaxWait > 0) {
+          long left = cfgMaxWait - (now - start);
+          if (left <= 0) {
+            throw new TimeoutException("USER_PREEMPT_WAIT_TIMEOUT: user remained active for >" + cfgMaxWait + "ms");
+          }
           if (sleepMs > left) sleepMs = (int)left;
         }
         Thread.Sleep(Math.Max(1, sleepMs));
@@ -387,8 +443,8 @@ public static class UserPreempt {
 
   public static string StatusSummary() {
     long rem = RemainingLockMs();
-    return string.Format("enabled={0} hook={1} locked={2} remaining_ms={3} lock_ms={4} threshold_px={5} count={6} last_source={7} aborted={8} abort_hotkey={9}",
-      _enabled, _hookInstalled, rem > 0, rem, LockDurationMs, MouseMoveThresholdPx, PreemptCount,
+    return string.Format("enabled={0} hook={1} locked={2} remaining_ms={3} lock_ms={4} threshold_px={5} max_wait_ms={6} ignore_ext_injected={7} count={8} last_source={9} aborted={10} abort_hotkey={11}",
+      _enabled, _hookInstalled, rem > 0, rem, LockDurationMs, MouseMoveThresholdPx, MaxWaitMs, _ignoreExternalInjected, PreemptCount,
       string.IsNullOrEmpty(_lastSource) ? "none" : _lastSource, _aborted, _abortHotkeyName);
   }
 
@@ -1298,22 +1354,35 @@ public static class DaemonScheduler {
     string token = Guid.NewGuid().ToString("N");
     LinkedListNode<string> node = null;
 
+    long preemptWaitStart = -1;
     lock (_sync) { node = _waitQueue.AddLast(token); }
     try {
       while (true) {
         UserPreempt.ThrowIfAborted();
+        UserPreempt.ThrowIfClientDisconnected();
         long now = UserPreempt.NowMs();
         long remTotal = deadline - now;
         if (remTotal <= 0) throw new TimeoutException("INPUT_QUEUE_TIMEOUT waiting for user preempt/lock");
 
         if (UserPreempt.IsPreempted()) {
+          if (preemptWaitStart < 0) preemptWaitStart = now;
+          int maxPreempt = UserPreempt.MaxWaitMs;
+          long sliceMs = Math.Min(200L, remTotal);
+          if (maxPreempt > 0) {
+            long leftPreempt = maxPreempt - (now - preemptWaitStart);
+            if (leftPreempt <= 0) {
+              throw new TimeoutException("USER_PREEMPT_WAIT_TIMEOUT: user remained active for >" + maxPreempt + "ms");
+            }
+            if (sliceMs > leftPreempt) sliceMs = leftPreempt;
+          }
           if (onHeartbeat != null && heartbeatIntervalMs > 0 && (now - lastBeat) >= heartbeatIntervalMs) {
             lastBeat = now;
             try { onHeartbeat("PREEMPT"); } catch { }
           }
-          UserPreempt.WaitIfPreempted((int)Math.Min(200L, remTotal));
+          UserPreempt.WaitIfPreempted((int)sliceMs);
           continue;
         }
+        preemptWaitStart = -1;
 
         lock (_sync) {
           UserPreempt.ThrowIfAborted();
@@ -1596,10 +1665,12 @@ public static class Native {
 
   // Focuses a window without blocking on UserPreempt.WaitIfPreempted (used for immediate preempt restore & resume).
   public static bool ForceForegroundRaw(IntPtr h, bool maximize) {
-    if (UserPreempt.IsAborted) return false;
+    if (UserPreempt.IsAborted || h == IntPtr.Zero) return false;
+    IntPtr fg = GetForegroundWindow();
+    if (!maximize && !IsIconic(h) && fg == h) return true;
     if (IsIconic(h)) ShowWindow(h, 9);
     if (maximize) ShowWindow(h, 3);
-    IntPtr fg = GetForegroundWindow();
+    fg = GetForegroundWindow();
     uint dummy;
     uint fgThread = GetWindowThreadProcessId(fg, out dummy);
     uint myThread = GetCurrentThreadId();
@@ -1611,6 +1682,31 @@ public static class Native {
     if (a2) AttachThreadInput(myThread, targetThread, false);
     if (a1) AttachThreadInput(myThread, fgThread, false);
     return ok || GetForegroundWindow() == h;
+  }
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool PeekNamedPipe(IntPtr hNamedPipe, IntPtr lpBuffer, uint nBufferSize, IntPtr lpBytesRead, out uint lpTotalBytesAvail, IntPtr lpBytesLeftThisMessage);
+
+  // Non-blocking kernel check for Windows named-pipe disconnect (ERROR_BROKEN_PIPE=109, ERROR_PIPE_NOT_CONNECTED=233, ERROR_INVALID_HANDLE=6).
+  public static bool IsNamedPipeDisconnected(SafeHandle pipeHandle) {
+    if (pipeHandle == null || pipeHandle.IsInvalid || pipeHandle.IsClosed) return true;
+    bool added = false;
+    try {
+      pipeHandle.DangerousAddRef(ref added);
+      uint avail;
+      bool ok = PeekNamedPipe(pipeHandle.DangerousGetHandle(), IntPtr.Zero, 0, IntPtr.Zero, out avail, IntPtr.Zero);
+      if (!ok) {
+        int err = Marshal.GetLastWin32Error();
+        if (err == 109 || err == 233 || err == 6) return true;
+      }
+      return false;
+    } catch (ObjectDisposedException) {
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (added) pipeHandle.DangerousRelease();
+    }
   }
 }
 

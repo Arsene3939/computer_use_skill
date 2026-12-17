@@ -4,7 +4,7 @@
   Eyes  : screenshot (grid) / snapshot (UI Automation element list + numbered Set-of-Mark boxes)
   Hands : SendInput mouse & keyboard with real move events (reliable in WinUI apps such as the new Paint)
   Headless: uia_invoke / uia_set_value / uia_toggle (UI Automation patterns without moving cursor or stealing focus)
-  Safety: UserPreempt 0.5s (500ms) physical mouse/keyboard preempt lock, per-display snapshot isolation, and display coordinate fence.
+  Safety: UserPreempt 1.5s (1500ms) physical mouse/keyboard preempt lock, per-display snapshot isolation, and display coordinate fence.
 
 .EXAMPLES
   .\computer_use.ps1 snapshot                         # annotated screenshot + element list (labels)
@@ -97,6 +97,22 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Action -in @('ocr', 'ocr_status', 'click_text', 'wait_for')) {
+  $cuCfgLoader = Join-Path $PSScriptRoot 'cu_config.ps1'
+  if (Test-Path -LiteralPath $cuCfgLoader) {
+    try {
+      . $cuCfgLoader
+      $cuCfg = Get-CUConfig $PSScriptRoot
+      if (-not $PSBoundParameters.ContainsKey('OcrEngine') -and $cuCfg.ocr.engine) {
+        $eng = "$($cuCfg.ocr.engine)".ToLower()
+        if ($eng -in @('auto', 'oneocr', 'rapidocr', 'windows_ocr')) { $OcrEngine = $eng }
+      }
+      if (-not $PSBoundParameters.ContainsKey('OcrTimeoutMs') -and $cuCfg.ocr.timeout_ms -and [int]$cuCfg.ocr.timeout_ms -ge 1000) {
+        $OcrTimeoutMs = [int]$cuCfg.ocr.timeout_ms
+      }
+    } catch {}
+  }
+}
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
 # ---------- load native layer (compile once, cache DLL) ----------
@@ -1034,8 +1050,16 @@ switch ($Action) {
   'activate' {
     $w = Find-Window $Text
     if (-not $w) { throw "No window titled like '$Text'" }
+    $h = [IntPtr]$w.Hwnd
+    $alreadyOnTarget = $true
+    if ($region.D) {
+      $cx = ($w.Left + $w.Right) / 2; $cy = ($w.Top + $w.Bottom) / 2
+      $alreadyOnTarget = ($cx -ge $region.L -and $cx -lt $region.R -and $cy -ge $region.T -and $cy -lt $region.B)
+    }
+    $preemptBefore = [CU.UserPreempt]::PreemptCount
+    $alreadyFg = (-not $Maximize) -and $alreadyOnTarget -and (-not [CU.Native]::IsIconic($h)) -and ([CU.Native]::GetForegroundWindow() -eq $h)
     $ok = Set-WindowOnTarget $w
-    Start-Sleep -Milliseconds 300
+    if (-not ($alreadyFg -and ([CU.UserPreempt]::PreemptCount -eq $preemptBefore))) { Start-Sleep -Milliseconds 300 }
     Write-Output "activated: $($w.Title) on $($region.Name) (foreground=$ok)"
   }
 

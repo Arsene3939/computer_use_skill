@@ -12,7 +12,7 @@
     the batch so activate + clipboard + click + type execute atomically.
   - User Preemption (Highest Priority): Physical mouse movement/clicks or keyboard presses detected
     by CU.UserPreempt's low-level hooks immediately pause running input actions and batch schedules,
-    holding a 1.5-second (1500ms) preempt lock before resuming queued operations.
+    holding a 1.5-second (1500ms, configurable via config.json / local/config.json) preempt lock before resuming queued operations.
   - Emergency Abort Hotkey: Pressing the configured abort hotkey (default Ctrl+Alt+Backspace) immediately
     aborts all active and queued operations, releases held keys/buttons, writes state\abort_event.json,
     and returns ABORTED_BY_USER so managing agents halt and notify the user.
@@ -23,7 +23,7 @@
   argument syntax, e.g.  click -X 10 -Y 20  /  click_text -Text '開始遊戲'), then a line <<END>>.
   Server streams "### [i] <cmd> (<ms> ms)" + output per command, then <<END>>.
   Special commands:
-    __ping | __stop | __status | __preempt_status | __preempt_config -Ms <n> [-ThresholdPx <n>] [-RestoreCursor true|false [-RestoreFocus true|false]]
+    __ping | __stop | __status | __reload_config | __preempt_status | __preempt_config -Ms <n> [-ThresholdPx <n>] [-MaxWaitSec <n>] [-IgnoreExternalInjected true|false] [-RestoreCursor true|false] [-RestoreFocus true|false]
     __preempt_rehook | __hud [-On|-Off]
     __abort [-Reason <text>] | __abort_status | __abort_clear | __abort_config -Hotkey <spec>
     __leases | __lease -Agent <id> -Display <disp> [-TtlSec <n>] | __release -Agent <id> [-Display <disp>]
@@ -32,6 +32,7 @@
 #>
 $ErrorActionPreference = 'Stop'
 $dir = $PSScriptRoot
+. (Join-Path $dir 'cu_config.ps1')
 $script = Join-Path $dir 'computer_use.ps1'
 $pipeName = 'cu_daemon'
 $maxWorkers = 16
@@ -42,12 +43,20 @@ $pidFile = Join-Path $stateDir 'daemon.pid'
 $abortFile = Join-Path $stateDir 'abort_event.json'
 New-Item -ItemType Directory -Force $stateDir | Out-Null
 
+$initCfg = Get-CUConfig $dir
+$initMaxLog = 10485760L
+$initRetDays = 7
+try { if ($null -ne $initCfg.daemon.max_log_bytes) { $initMaxLog = [long]$initCfg.daemon.max_log_bytes } } catch {}
+try { if ($null -ne $initCfg.daemon.screenshot_retention_days) { $initRetDays = [int]$initCfg.daemon.screenshot_retention_days } } catch {}
 $shared = [hashtable]::Synchronized(@{
   Running = $true
   LogLock = (New-Object object)
   LogFile = $logFile
   AbortFile = $abortFile
   DaemonPid = $PID
+  RepoRoot = $dir
+  MaxLogBytes = $initMaxLog
+  ScreenshotRetentionDays = $initRetDays
 })
 
 function Write-Log([string]$m) {
@@ -83,14 +92,14 @@ function Invoke-DaemonMaintenance {
   try {
     if (Test-Path $logFile) {
       $fi = Get-Item -Path $logFile -ErrorAction SilentlyContinue
-      if ($fi -and $fi.Length -gt 10485760) {
+      if ($fi -and $shared.MaxLogBytes -gt 0 -and $fi.Length -gt $shared.MaxLogBytes) {
         $lock = $shared.LogLock
         [Threading.Monitor]::Enter($lock)
         try {
           $backup = "$logFile.1"
           Move-Item -Path $logFile -Destination $backup -Force -ErrorAction SilentlyContinue
         } finally { [Threading.Monitor]::Exit($lock) }
-        Write-Log 'rotated daemon.log (>10 MB)'
+        Write-Log "rotated daemon.log (>$($shared.MaxLogBytes) bytes)"
       }
     }
   } catch {}
@@ -98,7 +107,8 @@ function Invoke-DaemonMaintenance {
   # 2. Clean screenshots older than 7 days
   try {
     if (Test-Path $shotsDir) {
-      $cutoff = (Get-Date).AddDays(-7)
+      $retDays = if ($shared.ScreenshotRetentionDays -gt 0) { $shared.ScreenshotRetentionDays } else { 7 }
+      $cutoff = (Get-Date).AddDays(-$retDays)
       Get-ChildItem -Path $shotsDir -File -ErrorAction SilentlyContinue |
         Where-Object { ($_.Extension -ieq '.png' -or $_.Extension -ieq '.jpg') -and $_.LastWriteTime -lt $cutoff } |
         Remove-Item -Force -ErrorAction SilentlyContinue
@@ -127,10 +137,37 @@ $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $sec = New-Object IO.Pipes.PipeSecurity
 $sec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule($sid, 'FullControl', 'Allow')))
 
+function ConvertTo-CUBool($v, [bool]$defaultVal) {
+  if ($v -is [bool]) { return $v }
+  $sv = "$v".Trim()
+  if ($sv -match '^(?i)(false|0|off)$') { return $false }
+  if ($sv -match '^(?i)(true|1|on)$') { return $true }
+  return $defaultVal
+}
+
+function Apply-DaemonConfig([hashtable]$cfg) {
+  if (-not $cfg) { return }
+  if ('CU.UserPreempt' -as [type]) {
+    try { if ($null -ne $cfg.preempt.lock_duration_ms) { [CU.UserPreempt]::LockDurationMs = [int]$cfg.preempt.lock_duration_ms } } catch { Write-Log "invalid preempt.lock_duration_ms: $_" }
+    try { if ($null -ne $cfg.preempt.mouse_move_threshold_px) { [CU.UserPreempt]::MouseMoveThresholdPx = [int]$cfg.preempt.mouse_move_threshold_px } } catch { Write-Log "invalid preempt.mouse_move_threshold_px: $_" }
+    try { if ($null -ne $cfg.preempt.max_wait_sec) { [CU.UserPreempt]::MaxWaitMs = [Math]::Max(0, [int]$cfg.preempt.max_wait_sec) * 1000 } } catch { Write-Log "invalid preempt.max_wait_sec: $_" }
+    try { if ($null -ne $cfg.preempt.ignore_external_injected) { [CU.UserPreempt]::IgnoreExternalInjected = (ConvertTo-CUBool $cfg.preempt.ignore_external_injected $false) } } catch { Write-Log "invalid preempt.ignore_external_injected: $_" }
+    try { if ($cfg.abort.hotkey) { [CU.UserPreempt]::SetAbortHotkey([string]$cfg.abort.hotkey) | Out-Null } } catch { Write-Log "invalid abort.hotkey: $_" }
+  }
+  if ('CU.DaemonScheduler' -as [type]) {
+    try { if ($null -ne $cfg.preempt.restore_cursor) { [CU.DaemonScheduler]::RestoreCursorEnabled = (ConvertTo-CUBool $cfg.preempt.restore_cursor $true) } } catch { Write-Log "invalid preempt.restore_cursor: $_" }
+    try { if ($null -ne $cfg.preempt.restore_focus) { [CU.DaemonScheduler]::RestoreFocusEnabled = (ConvertTo-CUBool $cfg.preempt.restore_focus $true) } } catch { Write-Log "invalid preempt.restore_focus: $_" }
+  }
+  try { if ($null -ne $cfg.daemon.max_log_bytes) { $shared.MaxLogBytes = [long]$cfg.daemon.max_log_bytes } } catch { Write-Log "invalid daemon.max_log_bytes: $_" }
+  try { if ($null -ne $cfg.daemon.screenshot_retention_days) { $shared.ScreenshotRetentionDays = [int]$cfg.daemon.screenshot_retention_days } } catch { Write-Log "invalid daemon.screenshot_retention_days: $_" }
+}
+
 # warm-up: compile/load the native DLL, OCR runtime, and start physical UserPreempt hooks + Status HUD once
 try { & $script screen_size *> $null } catch { Write-Log "warm-up failed: $_" }
+Apply-DaemonConfig $initCfg
 if ('CU.UserPreempt' -as [type]) { [CU.UserPreempt]::EnsureStarted() }
-if (('CU.StatusHud' -as [type]) -and $env:CU_NO_HUD -ne '1') {
+$initHud = $true; try { if ($null -ne $initCfg.hud.enabled) { $initHud = ConvertTo-CUBool $initCfg.hud.enabled $true } } catch {}
+if (('CU.StatusHud' -as [type]) -and $env:CU_NO_HUD -ne '1' -and $initHud) {
   try { [CU.StatusHud]::Start() } catch { Write-Log "status hud start failed: $_" }
 }
 Invoke-DaemonMaintenance
@@ -203,7 +240,7 @@ $workerScript = {
   }
 
   function Is-ControlCommand([string]$trimmed) {
-    return ($trimmed -match '^__(ping|stop|status|preempt_status|preempt_config|preempt_rehook|abort|abort_status|abort_clear|abort_config|hud|leases|release|unlock)(\s|$)')
+    return ($trimmed -match '^__(ping|stop|status|reload_config|preempt_status|preempt_config|preempt_rehook|abort|abort_status|abort_clear|abort_config|hud|leases|release|unlock)(\s|$)')
   }
 
   $utf8 = New-Object Text.UTF8Encoding($false)
@@ -272,8 +309,21 @@ $workerScript = {
       return
     }
 
-    $onQueueBeat = [Action[string]]{ param($kind) try { $writer.WriteLine("<<HEARTBEAT:$kind>>") } catch {} }
-    $onPreemptBeat = [Action]{ try { $writer.WriteLine('<<HEARTBEAT:PREEMPT>>') } catch {} }
+    $pipeState = @{ Broken = $false }
+    $onQueueBeat = [Action[string]]{ param($kind) try { $writer.WriteLine("<<HEARTBEAT:$kind>>") } catch { $pipeState.Broken = $true } }
+    $onPreemptBeat = [Action]{ try { $writer.WriteLine('<<HEARTBEAT:PREEMPT>>') } catch { $pipeState.Broken = $true } }
+    $isPipeClosed = [Func[bool]]{
+      if ($pipeState.Broken) { return $true }
+      try {
+        if (-not $pipe.IsConnected) { $pipeState.Broken = $true; return $true }
+        if ([CU.Native]::IsNamedPipeDisconnected($pipe.SafePipeHandle)) { $pipeState.Broken = $true; return $true }
+        return $false
+      } catch {
+        $pipeState.Broken = $true
+        return $true
+      }
+    }
+    [CU.UserPreempt]::SetThreadWaitHooks($onPreemptBeat, 5000, $isPipeClosed)
     if ($needsInputLock) {
       try {
         $inputToken = [CU.DaemonScheduler]::EnterInputSection($batchAgent, 600000, $onQueueBeat, 5000)
@@ -282,7 +332,16 @@ $workerScript = {
         $px = if ($hasPhys) { [CU.UserPreempt]::LastPhysicalMouseX } else { 0 }
         $py = if ($hasPhys) { [CU.UserPreempt]::LastPhysicalMouseY } else { 0 }
         [CU.DaemonScheduler]::SetPreBatchUserContext($preBatchFg, $px, $py, $hasPhys)
+      } catch [TimeoutException] {
+        $writer.WriteLine("ERROR: $($_.Exception.Message)")
+        $writer.WriteLine('<<END>>')
+        $pipe.WaitForPipeDrain()
+        return
       } catch [OperationCanceledException] {
+        if ($_.Exception.Message -like '*CLIENT_DISCONNECTED*') {
+          Write-WorkerLog "client disconnected while waiting for input queue -> cancelling batch"
+          return
+        }
         Sync-WorkerAbortFile
         $writer.WriteLine((Format-AbortError))
         $writer.WriteLine('<<END>>')
@@ -316,11 +375,44 @@ $workerScript = {
         $writer.WriteLine([CU.UserPreempt]::StatusSummary())
         continue
       }
+      if ($trimmed -eq '__reload_config') {
+        try {
+          . (Join-Path $sharedState.RepoRoot 'cu_config.ps1')
+          $reWarns = New-Object Collections.Generic.List[string]
+          $reCfg = Get-CUConfig $sharedState.RepoRoot 3>&1 | ForEach-Object {
+            if ($_ -is [Management.Automation.WarningRecord]) { $reWarns.Add("$($_.Message)") } else { $_ }
+          } | Select-Object -Last 1
+          $toBool = { param($v, $def) if ($v -is [bool]) { return $v }; $sv = "$v".Trim(); if ($sv -match '^(?i)(false|0|off)$') { return $false }; if ($sv -match '^(?i)(true|1|on)$') { return $true }; return $def }
+          try { if ($null -ne $reCfg.preempt.lock_duration_ms) { [CU.UserPreempt]::LockDurationMs = [int]$reCfg.preempt.lock_duration_ms } } catch { $reWarns.Add("preempt.lock_duration_ms: $_") }
+          try { if ($null -ne $reCfg.preempt.mouse_move_threshold_px) { [CU.UserPreempt]::MouseMoveThresholdPx = [int]$reCfg.preempt.mouse_move_threshold_px } } catch { $reWarns.Add("preempt.mouse_move_threshold_px: $_") }
+          try { if ($null -ne $reCfg.preempt.max_wait_sec) { [CU.UserPreempt]::MaxWaitMs = [Math]::Max(0, [int]$reCfg.preempt.max_wait_sec) * 1000 } } catch { $reWarns.Add("preempt.max_wait_sec: $_") }
+          try { if ($null -ne $reCfg.preempt.ignore_external_injected) { [CU.UserPreempt]::IgnoreExternalInjected = (& $toBool $reCfg.preempt.ignore_external_injected $false) } } catch { $reWarns.Add("preempt.ignore_external_injected: $_") }
+          try { if ($null -ne $reCfg.preempt.restore_cursor) { [CU.DaemonScheduler]::RestoreCursorEnabled = (& $toBool $reCfg.preempt.restore_cursor $true) } } catch { $reWarns.Add("preempt.restore_cursor: $_") }
+          try { if ($null -ne $reCfg.preempt.restore_focus) { [CU.DaemonScheduler]::RestoreFocusEnabled = (& $toBool $reCfg.preempt.restore_focus $true) } } catch { $reWarns.Add("preempt.restore_focus: $_") }
+          try { if ($reCfg.abort.hotkey) { [CU.UserPreempt]::SetAbortHotkey([string]$reCfg.abort.hotkey) | Out-Null } } catch { $reWarns.Add("abort.hotkey: $_") }
+          try { if ($null -ne $reCfg.daemon.max_log_bytes) { $sharedState.MaxLogBytes = [long]$reCfg.daemon.max_log_bytes } } catch { $reWarns.Add("daemon.max_log_bytes: $_") }
+          try { if ($null -ne $reCfg.daemon.screenshot_retention_days) { $sharedState.ScreenshotRetentionDays = [int]$reCfg.daemon.screenshot_retention_days } } catch { $reWarns.Add("daemon.screenshot_retention_days: $_") }
+          if ($env:CU_NO_HUD -ne '1') {
+            try { if (& $toBool $reCfg.hud.enabled $true) { [CU.StatusHud]::Start() } else { [CU.StatusHud]::Stop() } } catch { $reWarns.Add("hud.enabled: $_") }
+          }
+          foreach ($rw in $reWarns) { Write-WorkerLog "reload_config warning: $rw" }
+          $warnSuffix = if ($reWarns.Count -gt 0) { " warnings=[" + ($reWarns -join "; ") + "]" } else { "" }
+          $writer.WriteLine("reloaded config: " + [CU.UserPreempt]::StatusSummary() + " restore_cursor=" + [CU.DaemonScheduler]::RestoreCursorEnabled + " restore_focus=" + [CU.DaemonScheduler]::RestoreFocusEnabled + " hud=" + [CU.StatusHud]::IsRunning + $warnSuffix)
+        } catch {
+          $writer.WriteLine("ERROR: reload_config failed: $_")
+        }
+        continue
+      }
       if ($trimmed -match '^__preempt_config(\s|$)') {
         $msVal = Get-ArgVal $trimmed 'Ms'
         if ($msVal -match '^\d+$') { [CU.UserPreempt]::LockDurationMs = [int]$msVal }
         $thVal = Get-ArgVal $trimmed 'ThresholdPx'
         if ($thVal -match '^\d+$') { [CU.UserPreempt]::MouseMoveThresholdPx = [int]$thVal }
+        $mwVal = Get-ArgVal $trimmed 'MaxWaitSec'
+        if ($mwVal -match '^\d+$') { [CU.UserPreempt]::MaxWaitMs = [int]$mwVal * 1000 }
+        $ieiVal = Get-ArgVal $trimmed 'IgnoreExternalInjected'
+        if ($ieiVal -match '^(?i)(true|1|on)$') { [CU.UserPreempt]::IgnoreExternalInjected = $true }
+        elseif ($ieiVal -match '^(?i)(false|0|off)$') { [CU.UserPreempt]::IgnoreExternalInjected = $false }
         $rcVal = Get-ArgVal $trimmed 'RestoreCursor'
         if ($rcVal -match '^(?i)(true|1|on)$') { [CU.DaemonScheduler]::RestoreCursorEnabled = $true }
         elseif ($rcVal -match '^(?i)(false|0|off)$') { [CU.DaemonScheduler]::RestoreCursorEnabled = $false }
@@ -424,12 +516,21 @@ $workerScript = {
         break
       }
 
-      # Pause before every non-read-only command if physical user input triggered the 2s preempt lock.
+      # Pause before every non-read-only command if physical user input triggered the preempt lock.
       $isReadOnly = [CU.DaemonScheduler]::IsReadOnlyCommand($trimmed)
       if (-not $isReadOnly) {
         try {
           [CU.UserPreempt]::WaitIfPreempted(-1, $onPreemptBeat, 5000) | Out-Null
+        } catch [TimeoutException] {
+          $aborted = $true
+          $writer.WriteLine("ERROR: $($_.Exception.Message)")
+          $writer.WriteLine("batch cancelled at command $i")
+          break
         } catch [OperationCanceledException] {
+          if ($_.Exception.Message -like '*CLIENT_DISCONNECTED*') {
+            Write-WorkerLog "client disconnected while waiting on preempt -> cancelling remaining batch at command $i"
+            return
+          }
           Sync-WorkerAbortFile
           $aborted = $true
           $writer.WriteLine((Format-AbortError))
@@ -447,13 +548,29 @@ $workerScript = {
           if ($_ -is [Management.Automation.ErrorRecord]) { "ERROR: $($_.Exception.Message)" } else { "$_" }
         }
       }
+      catch [TimeoutException] {
+        $aborted = $true
+        $out = @("ERROR: $($_.Exception.Message)"); $failed = $true
+      }
       catch [OperationCanceledException] {
+        if ($_.Exception.Message -like '*CLIENT_DISCONNECTED*') {
+          Write-WorkerLog "client disconnected mid-command $i -> cancelling batch"
+          return
+        }
         Sync-WorkerAbortFile
         $aborted = $true
         $out = @((Format-AbortError)); $failed = $true
       }
       catch {
-        if ([CU.UserPreempt]::IsAborted -or $_.Exception.Message -like '*ABORTED_BY_USER*') {
+        $inner = $_.Exception.InnerException
+        if ($_.Exception.Message -like '*CLIENT_DISCONNECTED*' -or ($inner -and $inner.Message -like '*CLIENT_DISCONNECTED*')) {
+          Write-WorkerLog "client disconnected mid-command $i -> cancelling batch"
+          return
+        } elseif (($inner -is [TimeoutException]) -or $_.Exception.Message -like '*USER_PREEMPT_WAIT_TIMEOUT*') {
+          $aborted = $true
+          $msg = if ($inner -is [TimeoutException]) { $inner.Message } else { $_.Exception.Message }
+          $out = @("ERROR: $msg"); $failed = $true
+        } elseif ([CU.UserPreempt]::IsAborted -or $_.Exception.Message -like '*ABORTED_BY_USER*') {
           Sync-WorkerAbortFile
           $aborted = $true
           $out = @((Format-AbortError)); $failed = $true
@@ -477,6 +594,7 @@ $workerScript = {
   }
   catch { Write-WorkerLog "connection error: $_" }
   finally {
+    try { [CU.UserPreempt]::ClearThreadWaitHooks() } catch {}
     if ($inputToken) {
       [CU.DaemonScheduler]::ClearPreBatchUserContext()
       [CU.DaemonScheduler]::ExitInputSection($inputToken)

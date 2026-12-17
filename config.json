@@ -1,0 +1,29 @@
+{
+  "preempt": {
+    "lock_duration_ms": 1500,
+    "mouse_move_threshold_px": 3,
+    "restore_cursor": true,
+    "restore_focus": true,
+    "max_wait_sec": 0,
+    "ignore_external_injected": false
+  },
+  "abort": {
+    "hotkey": "Ctrl+Alt+Backspace"
+  },
+  "hud": {
+    "enabled": true
+  },
+  "daemon": {
+    "read_timeout_sec": 60,
+    "max_log_bytes": 10485760,
+    "screenshot_retention_days": 7
+  },
+  "ocr": {
+    "engine": "auto",
+    "timeout_ms": 10000
+  },
+  "display_lease": {
+    "ttl_sec": 90,
+    "renew_interval_sec": 20
+  }
+}
