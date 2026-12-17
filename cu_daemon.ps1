@@ -12,7 +12,7 @@
     the batch so activate + clipboard + click + type execute atomically.
   - User Preemption (Highest Priority): Physical mouse movement/clicks or keyboard presses detected
     by CU.UserPreempt's low-level hooks immediately pause running input actions and batch schedules,
-    holding a 0.5-second (500ms) preempt lock before resuming queued operations.
+    holding a 1.5-second (1500ms) preempt lock before resuming queued operations.
   - Emergency Abort Hotkey: Pressing the configured abort hotkey (default Ctrl+Alt+Backspace) immediately
     aborts all active and queued operations, releases held keys/buttons, writes state\abort_event.json,
     and returns ABORTED_BY_USER so managing agents halt and notify the user.

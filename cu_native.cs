@@ -18,7 +18,7 @@ namespace CU {
 //   queued automation operations, releases held keys/buttons, and notifies callers/managing agents.
 // - Synthetic SendInput events (flagged INJECTED or tagged CU_EXTRA_INFO) and 0-2px mouse jitter are ignored.
 public static class UserPreempt {
-  public const int DefaultLockDurationMs = 500;
+  public const int DefaultLockDurationMs = 1500;
   public const int DefaultMouseMoveThresholdPx = 3;
   public const string DefaultAbortHotkey = "Ctrl+Alt+Backspace";
   public static readonly IntPtr CU_EXTRA_INFO = new IntPtr(0x4355494E); // "CUIN"

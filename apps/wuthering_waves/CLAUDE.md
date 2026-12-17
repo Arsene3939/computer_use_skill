@@ -57,7 +57,7 @@
 
 ## 活動小遊戲
 - 「拉海洛方塊·逆轉」操作與避坑見 `minigame_blocks.md`。
-- 「第二索拉：未名之夢」完整攻略、座標、自動化腳本（`dream_helper.ps1`）與進度筆記見 `minigame_unnamed_dream.md`。
+- 「第二索拉：未名之夢」攻略、座標、自動化腳本（`dream_helper.ps1`）與踩雷經驗見 `minigame_unnamed_dream.md`；個人進度放 `..\..\local\wuthering_waves_dream_progress.md`。
 
 ## 收尾
 - 關閉遊戲方式：`activate` → `alt+f4` 直接結束；需保留當局進度時改用遊戲內正常離開。視窗消失後 `Client-Win64-Shipping` 仍會殘留約 10–40 秒才結束，用 `WaitForExit` 等待即可（是否關閉依 `local\preference.md`）。

@@ -190,7 +190,20 @@ $args = $cleanArgs.ToArray()
 
 # already on the interactive desktop -> direct call unless -Batch / -Daemon / -UseDaemon / -AgentId / __* control command
 if (-not $forceDaemon -and [Diagnostics.Process]::GetCurrentProcess().SessionId -ne 0 -and $args.Count -and $args[0] -notin '-Batch', '-Daemon' -and $args[0] -notlike '__*') {
-  & (Join-Path $dir 'computer_use.ps1') @args
+  # re-assigned $args loses parameter-name binding when splatted -> rebuild named + positional splats
+  $named = @{}; $pos = [Collections.Generic.List[object]]::new()
+  for ($i = 0; $i -lt $args.Count; $i++) {
+    $a = "$($args[$i])"
+    if ($a -match '^-([A-Za-z]\w*)(:(.*))?$') {
+      # capture before the look-ahead -notmatch below overwrites $Matches
+      $pn = $Matches[1]; $hasInline = [bool]$Matches[2]; $inlineVal = $Matches[3]
+      if ($hasInline) { $named[$pn] = $inlineVal }
+      elseif (($i + 1) -lt $args.Count -and "$($args[$i + 1])" -notmatch '^-[A-Za-z]') { $named[$pn] = $args[++$i] }
+      else { $named[$pn] = $true }
+    } else { $pos.Add($args[$i]) }
+  }
+  $posArr = $pos.ToArray()
+  & (Join-Path $dir 'computer_use.ps1') @posArr @named
   return
 }
 

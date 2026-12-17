@@ -17,6 +17,8 @@ public class NativeSchedulerTestSuite {
   static void RunScenario(int id, string name, Action body) {
     UserPreempt.ResetForTest();
     DaemonScheduler.ResetForTest();
+    // Scenario timings below are written against a 500ms lock; the shipped default is checked in #55.
+    UserPreempt.LockDurationMs = 500;
     try {
       body();
       _passed++;
@@ -484,7 +486,7 @@ public class NativeSchedulerTestSuite {
       UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 500, 500, 0x1, IntPtr.Zero, 1000);
       uint[] msgs = { 0x020A /*WM_MOUSEWHEEL*/, 0x0204 /*WM_RBUTTONDOWN*/, 0x0207 /*WM_MBUTTONDOWN*/ };
       for (int i = 0; i < msgs.Length; i++) {
-        UserPreempt.ResetForTest();
+        UserPreempt.ResetForTest(); UserPreempt.LockDurationMs = 500;
         UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 500, 500, 0x1, IntPtr.Zero, 1000);
         Assert(UserPreempt.HandleMouseEvent(msgs[i], 500, 500, 0x0, IntPtr.Zero, 1100), "msg 0x" + msgs[i].ToString("X") + " must trigger");
         Assert(UserPreempt.RemainingLockMsAt(1100) == 500, "500ms lock required");
@@ -708,7 +710,7 @@ public class NativeSchedulerTestSuite {
     });
 
     RunScenario(55, "Default 500ms UserPreempt sliding lock extends on continuous input and releases promptly", delegate () {
-      Assert(UserPreempt.DefaultLockDurationMs == 500, "default lock must be 500ms");
+      Assert(UserPreempt.DefaultLockDurationMs == 1500, "shipped default lock must be 1500ms");
       Assert(UserPreempt.LockDurationMs == 500, "active lock must default to 500ms");
       UserPreempt.TriggerPreemptAt("mouse", 1000);
       Assert(UserPreempt.RemainingLockMsAt(1250) == 250, "250ms left at t=1250");

@@ -17,7 +17,7 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
 3. Check `local\preference.md` (if present) for user-specific display rules (e.g., which display is
    reserved for the terminal and must not be touched), accounts, and habits. Default target display
    is `-Display primary`.
-4. `task_timer.ps1 -Start "<task>"` - starts the run timer and snapshots usage (see *Wrap-up report*).
+4. `task_timer.ps1 -Start "<task>"` - starts the run timer and snapshots usage (see *Wrap-up report*). Only the managing agent does this; subagents must not call `-Start` (a single shared state file - it overwrites the parent's timer).
 
 ## Wrap-up report (every task)
 - Mark phases as you go: `task_timer.ps1 -Phase "<name>"` (ends the previous phase).
@@ -73,7 +73,7 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
 | uia_invoke / uia_set_value / uia_toggle | `-Name n` \| `-Label n` `[-Window t] [-ControlType c] [-Text s]` | headless UIA Pattern actions (no cursor move / no focus steal) |
 | (all) | `-Display primary\|secondary\|all\|<index> [-AgentId id] [-NoFence] [-OcrTimeoutMs 10000] [-RestoreCursor] [-RestoreFocus] [-StrictPreemptGuard]` | default primary; write coords are fenced to target display unless `-NoFence`; `-RestoreCursor`/`-RestoreFocus` return cursor & foreground window focus to user's monitor; `-StrictPreemptGuard` aborts click if preempt changed window |
 
-Daemon: `run_in_session1.ps1 -Daemon status|start|stop|restart` (**restart after editing `cu_native.cs`**); supports multi-connection RW concurrency, `-TimeoutSec 60` async read timeout with auto-restart, on-demand non-focus-stealing corner Status HUD (visible only while an agent task is running or aborted; `__hud -On|-Off`), automatic log rotation (>10 MB) + 7-day screenshot cleanup + hook auto-rehook (`__preempt_rehook`), cross-monitor cursor & window focus restore (enabled by default; `__preempt_config -RestoreCursor true|false -RestoreFocus true|false`), `__lease`/`__release`/`__leases`/`__lock`/`__unlock`/`__status`/`__preempt_status`, a **0.5s (500ms) physical user input preempt lock** (any real mouse movement/click or keypress immediately pauses active scripts and batches for 0.5s before resuming; configurable via `__preempt_config -Ms <n>`), and an **Emergency Abort Hotkey** (default `Ctrl+Alt+Backspace`, configurable via `__abort_config -Hotkey <spec>`; `__abort` / `__abort_status` / `__abort_clear`); log in `state\daemon.log`.
+Daemon: `run_in_session1.ps1 -Daemon status|start|stop|restart` (**restart after editing `cu_native.cs`**); supports multi-connection RW concurrency, `-TimeoutSec 60` async read timeout with auto-restart, on-demand non-focus-stealing corner Status HUD (visible only while an agent task is running or aborted; `__hud -On|-Off`), automatic log rotation (>10 MB) + 7-day screenshot cleanup + hook auto-rehook (`__preempt_rehook`), cross-monitor cursor & window focus restore (enabled by default; `__preempt_config -RestoreCursor true|false -RestoreFocus true|false`), `__lease`/`__release`/`__leases`/`__lock`/`__unlock`/`__status`/`__preempt_status`, a **1.5s (1500ms) physical user input preempt lock** (any real mouse movement/click or keypress immediately pauses active scripts and batches for 1.5s before resuming; configurable via `__preempt_config -Ms <n>`), and an **Emergency Abort Hotkey** (default `Ctrl+Alt+Backspace`, configurable via `__abort_config -Hotkey <spec>`; `__abort` / `__abort_status` / `__abort_clear`); log in `state\daemon.log`.
 
 ## Emergency Abort & Subagent Notification (Mandatory)
 - **Before/immediately after dispatching subagents** (or starting any background automation task), the managing/main agent **MUST output a clear message telling the user the Emergency Abort Hotkey** (default `Ctrl+Alt+Backspace`, or the currently configured hotkey from `__abort_status`), explaining that pressing it immediately aborts all active/queued operations and notifies the managing agent.
@@ -87,6 +87,9 @@ Daemon: `run_in_session1.ps1 -Daemon status|start|stop|restart` (**restart after
 ## Rules of thumb
 - Coordinates are **global** physical pixels; use grid labels / element list / OCR centers, not pixels of a scaled image.
 - `-Text`/`-Window` match **substrings** - pass the full window title, or you may hit the terminal.
+  `activate`/`launch` rank title matches from terminals/editors/browsers (`WindowsTerminal`, `Code`, `chrome`, ...)
+  last, because a terminal tab is often titled after the user's prompt. Prefer the process name
+  (e.g. `activate -Text Client-Win64-Shipping`) when the title is generic.
 - OCR: 3-tier local pipeline (**OneOCR** -> **RapidOCR** -> **Windows.Media.Ocr**). Matching ignores spaces/case;
   on fallback, stderr logs `[OCR FALLBACK]` and `state\ocr_status.json` records `engine`/`fallback`/`reason`.
   RapidOCR auto-discovers `$env:CU_PYTHON` / `.venv\Scripts\python.exe` before PATH `python`; prefer native `-Scale 1`

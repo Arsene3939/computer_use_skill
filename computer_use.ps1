@@ -400,10 +400,14 @@ function Send-Keys([string]$combo, [int]$holdMs = 20) {
   }
 }
 
+# Terminals/editors/browsers echo arbitrary text in their titles (e.g. a terminal titled after the
+# user's prompt), so their title matches rank last: app title -> process name -> host title.
+$script:TitleHosts = @('WindowsTerminal', 'OpenConsole', 'conhost', 'cmd', 'powershell', 'pwsh', 'Code', 'chrome', 'msedge', 'firefox', 'explorer')
 function Find-Window([string]$q) {
   $ws = @([CU.Uia]::Windows() | Where-Object { $_.Class -notlike 'Shell_*TrayWnd' })
-  $w = $ws | Where-Object { $_.Title -like "*$q*" } | Select-Object -First 1
+  $w = $ws | Where-Object { $_.Title -like "*$q*" -and $script:TitleHosts -notcontains $_.Process } | Select-Object -First 1
   if (-not $w) { $w = $ws | Where-Object { $_.Process -like "*$q*" } | Select-Object -First 1 }
+  if (-not $w) { $w = $ws | Where-Object { $_.Title -like "*$q*" } | Select-Object -First 1 }
   return $w
 }
 
@@ -1097,12 +1101,17 @@ switch ($Action) {
     }
 
     $matchQ = $launchLabel.ToLower()
-    $deadline = (Get-Date).AddSeconds($Timeout); $w = $null
+    # Title fallback (app already running) must skip hosts whose titles echo arbitrary text
+    # (terminals/editors/browsers), or a terminal titled after the user's prompt gets moved.
+    $titleHosts = $script:TitleHosts
+    $t0 = Get-Date; $deadline = $t0.AddSeconds($Timeout); $w = $null
     while (-not $w -and (Get-Date) -lt $deadline) {
       Start-Sleep -Milliseconds 400
       $ws = @([CU.Uia]::Windows() | Where-Object { $_.Class -notlike 'Shell_*TrayWnd' })
-      $w = $ws | Where-Object { $before -notcontains $_.Hwnd } | Select-Object -First 1
-      if (-not $w) { $w = $ws | Where-Object { $_.Title.ToLower().Contains($matchQ) -or $_.Title.ToLower().Contains($q) } | Select-Object -First 1 }
+      $w = $ws | Where-Object { $before -notcontains $_.Hwnd -and $titleHosts -notcontains $_.Process } | Select-Object -First 1
+      if (-not $w -and ((Get-Date) - $t0).TotalSeconds -ge [Math]::Min(3.0, $Timeout / 2.0)) {
+        $w = $ws | Where-Object { $titleHosts -notcontains $_.Process -and ($_.Title.ToLower().Contains($matchQ) -or $_.Title.ToLower().Contains($q)) } | Select-Object -First 1
+      }
     }
     $src = if ($exe) { " ($exe)" } else { '' }
     if (-not $w) { Write-Output "launched '$launchLabel'$src but no window detected within ${Timeout}s"; break }
