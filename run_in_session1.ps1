@@ -240,6 +240,9 @@ if (-not $forceDaemon -and [Diagnostics.Process]::GetCurrentProcess().SessionId 
     $tok = $parsedArgs[$j]
     if ($tok -match '^-([A-Za-z_]\w*):(.*)$' -and $cuParams.ContainsKey($Matches[1])) {
       $pName = $Matches[1]; $pVal = $Matches[2]
+      if ($pVal -eq '' -and ($j + 1) -lt $parsedArgs.Count) {
+        $pVal = $parsedArgs[++$j]
+      }
       if ($cuParams[$pName].SwitchParameter) {
         $namedParams[$pName] = ($pVal -match '^(?i)(true|1|on|\$true)$')
       } else {
@@ -259,9 +262,9 @@ if (-not $forceDaemon -and [Diagnostics.Process]::GetCurrentProcess().SessionId 
     }
   }
   if ($clientDisplay -and -not $namedParams.ContainsKey('Display')) { $namedParams['Display'] = $clientDisplay }
-  if ($clientRestoreCursor) { $namedParams['RestoreCursor'] = $true }
-  if ($clientRestoreFocus) { $namedParams['RestoreFocus'] = $true }
-  if ($clientStrictPreempt) { $namedParams['StrictPreemptGuard'] = $true }
+  if ($clientRestoreCursor -and -not $namedParams.ContainsKey('RestoreCursor')) { $namedParams['RestoreCursor'] = $true }
+  if ($clientRestoreFocus -and -not $namedParams.ContainsKey('RestoreFocus')) { $namedParams['RestoreFocus'] = $true }
+  if ($clientStrictPreempt -and -not $namedParams.ContainsKey('StrictPreemptGuard')) { $namedParams['StrictPreemptGuard'] = $true }
   $posArr = $posParams.ToArray()
   & $cuScript @namedParams @posArr
   return
@@ -271,13 +274,17 @@ if ($parsedArgs.Count -ge 2 -and $parsedArgs[0] -eq '-Daemon') {
   switch ($parsedArgs[1]) {
     'check' {
       if (-not (Test-DaemonAlive)) { 'daemon not running (up_to_date on next start)'; break }
-      $outdatedMsg = Get-DaemonOutdatedMessage
-      if ($outdatedMsg) {
-        Write-Output $outdatedMsg
-        exit 3
+      if (-not (Get-Command Test-CUDaemonUpToDate -ErrorAction SilentlyContinue)) {
+        Write-Output 'ERROR: cu_config.ps1 failed to load (Test-CUDaemonUpToDate unavailable)'
+        exit 1
       }
       $chk = Test-CUDaemonUpToDate $dir
       $pidText = if ($null -ne $chk.running_pid) { "$($chk.running_pid)" } else { 'unknown' }
+      if (-not $chk.up_to_date) {
+        $changedText = ($chk.changed_files -join ', ')
+        Write-Output "ERROR: DAEMON_OUTDATED: running daemon (pid=$pidText) is older than disk files ($changedText). Ask the user to restart the daemon with administrator privileges: run_in_session1.ps1 -Daemon restart"
+        exit 3
+      }
       "daemon ok (pid=$pidText up_to_date=True)"
     }
     'status' {
@@ -313,7 +320,7 @@ else { , ((@($parsedArgs) | ForEach-Object { ConvertTo-Arg "$_" }) -join ' ') }
 # Fail fast if a running daemon is older than cu_daemon.ps1 / cu_native.cs on disk (exempt lifecycle/inspection controls)
 $allExemptControl = ($lines.Count -gt 0)
 foreach ($ln in $lines) {
-  if ($ln.Trim() -notmatch '^(__stop|__ping|__status|__abort|__abort_status|__abort_clear|__leases|__release|__unlock)(\s|$)') {
+  if ($ln.Trim() -notmatch '^(__stop|__ping|__status|__preempt_status|__abort|__abort_status|__abort_clear|__leases|__release|__unlock)(\s|$)') {
     $allExemptControl = $false
     break
   }
