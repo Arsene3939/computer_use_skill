@@ -91,3 +91,109 @@ function Get-CUConfig([string]$RepoRoot) {
   }
   return $cfg
 }
+
+$script:CU_DaemonWatchedFiles = @('cu_daemon.ps1', 'cu_native.cs')
+
+function Get-CUFileSha256([string]$FilePath) {
+  if (-not (Test-Path -LiteralPath $FilePath)) { return '' }
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $bytes = [System.IO.File]::ReadAllBytes($FilePath)
+    $hash = $sha.ComputeHash($bytes)
+    return ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+  } finally {
+    $sha.Dispose()
+  }
+}
+
+function Get-CUDaemonFileHashes([string]$RepoRoot) {
+  $map = @{}
+  foreach ($rel in $script:CU_DaemonWatchedFiles) {
+    $map[$rel] = Get-CUFileSha256 (Join-Path $RepoRoot $rel)
+  }
+  return $map
+}
+
+function Write-CUDaemonFingerprint([string]$RepoRoot, [int]$DaemonPid) {
+  $stateDir = Join-Path $RepoRoot 'state'
+  if (-not (Test-Path -LiteralPath $stateDir)) { New-Item -ItemType Directory -Force $stateDir | Out-Null }
+  $fpPath = Join-Path $stateDir 'daemon_fingerprint.json'
+  $tmpPath = "$fpPath.tmp"
+  $payload = [ordered]@{
+    pid         = $DaemonPid
+    started_utc = (Get-Date).ToUniversalTime().ToString('o')
+    files       = Get-CUDaemonFileHashes $RepoRoot
+  }
+  $json = $payload | ConvertTo-Json -Depth 4
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($tmpPath, $json, $utf8NoBom)
+  if (Test-Path -LiteralPath $fpPath) {
+    try { [System.IO.File]::Replace($tmpPath, $fpPath, $null) } catch { Move-Item -LiteralPath $tmpPath -Destination $fpPath -Force }
+  } else {
+    Move-Item -LiteralPath $tmpPath -Destination $fpPath -Force
+  }
+  return $payload
+}
+
+function Test-CUDaemonUpToDate([string]$RepoRoot) {
+  $stateDir = Join-Path $RepoRoot 'state'
+  $fpPath = Join-Path $stateDir 'daemon_fingerprint.json'
+  $pidPath = Join-Path $stateDir 'daemon.pid'
+  $pidFromFile = $null
+  if (Test-Path -LiteralPath $pidPath) {
+    try {
+      $rawPid = (Get-Content -LiteralPath $pidPath -Raw -ErrorAction SilentlyContinue)
+      if ($rawPid -and $rawPid.Trim() -match '^\d+$') { $pidFromFile = [int]$rawPid.Trim() }
+    } catch {}
+  }
+
+  if (-not (Test-Path -LiteralPath $fpPath)) {
+    return @{
+      up_to_date    = $false
+      changed_files = @('fingerprint_missing')
+      running_pid   = $pidFromFile
+    }
+  }
+
+  $fp = $null
+  try {
+    $raw = Get-Content -LiteralPath $fpPath -Raw -Encoding UTF8
+    if ($raw -and $raw.Trim()) {
+      $fp = ConvertTo-CUHashtable ($raw | ConvertFrom-Json)
+    }
+  } catch {}
+
+  if (-not ($fp -is [hashtable]) -or -not ($fp['files'] -is [hashtable])) {
+    return @{
+      up_to_date    = $false
+      changed_files = @('fingerprint_corrupt')
+      running_pid   = $pidFromFile
+    }
+  }
+
+  $fpPid = $null
+  try { if ($null -ne $fp['pid']) { $fpPid = [int]$fp['pid'] } } catch {}
+  if ($null -ne $pidFromFile -and $null -ne $fpPid -and $pidFromFile -ne $fpPid) {
+    return @{
+      up_to_date    = $false
+      changed_files = @('pid_mismatch')
+      running_pid   = $pidFromFile
+    }
+  }
+
+  $curHashes = Get-CUDaemonFileHashes $RepoRoot
+  $changed = New-Object Collections.Generic.List[string]
+  foreach ($rel in $script:CU_DaemonWatchedFiles) {
+    $recorded = if ($fp['files'].ContainsKey($rel)) { "$($fp['files'][$rel])" } else { '' }
+    $current = "$($curHashes[$rel])"
+    if (-not $recorded -or $recorded -ne $current) {
+      $changed.Add($rel)
+    }
+  }
+
+  return @{
+    up_to_date    = ($changed.Count -eq 0)
+    changed_files = $changed.ToArray()
+    running_pid   = $(if ($null -ne $fpPid) { $fpPid } else { $pidFromFile })
+  }
+}
