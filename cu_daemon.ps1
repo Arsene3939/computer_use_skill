@@ -40,6 +40,7 @@ $stateDir = Join-Path $dir 'state'
 $shotsDir = Join-Path $dir 'screenshots'
 $logFile = Join-Path $stateDir 'daemon.log'
 $pidFile = Join-Path $stateDir 'daemon.pid'
+$fingerprintFile = Join-Path $stateDir 'daemon_fingerprint.json'
 $abortFile = Join-Path $stateDir 'abort_event.json'
 New-Item -ItemType Directory -Force $stateDir | Out-Null
 
@@ -130,6 +131,7 @@ $mutex = New-Object Threading.Mutex($true, 'Global\cu_daemon_singleton', [ref]$c
 if (-not $created) { Write-Log 'another daemon is running - exit'; return }
 
 Set-Content -Path $pidFile -Value "$PID" -Encoding ASCII
+try { $null = Write-CUDaemonFingerprint $dir $PID } catch { Write-Log "fingerprint write failed: $_" }
 Remove-Item -Path $abortFile -ErrorAction SilentlyContinue
 
 Add-Type -AssemblyName System.Core
@@ -365,8 +367,14 @@ $workerScript = {
         break
       }
       if ($trimmed -eq '__status') {
-        $writer.WriteLine(("pid={0} active_workers={1} active_tasks={2} hud_running={3} hud_visible={4} restore_cursor={5} restore_focus={6}" -f `
-          $sharedState.DaemonPid, [CU.DaemonScheduler]::ActiveWorkers, [CU.DaemonScheduler]::ActiveTaskWorkers, [CU.StatusHud]::IsRunning, [CU.StatusHud]::IsVisible, [CU.DaemonScheduler]::RestoreCursorEnabled, [CU.DaemonScheduler]::RestoreFocusEnabled))
+        $upToDateStr = 'unknown'
+        try {
+          . (Join-Path $sharedState.RepoRoot 'cu_config.ps1')
+          $fpCheck = Test-CUDaemonUpToDate $sharedState.RepoRoot
+          $upToDateStr = if ($fpCheck.up_to_date) { 'True' } else { 'False(' + ($fpCheck.changed_files -join ',') + ')' }
+        } catch {}
+        $writer.WriteLine(("pid={0} up_to_date={1} active_workers={2} active_tasks={3} hud_running={4} hud_visible={5} restore_cursor={6} restore_focus={7}" -f `
+          $sharedState.DaemonPid, $upToDateStr, [CU.DaemonScheduler]::ActiveWorkers, [CU.DaemonScheduler]::ActiveTaskWorkers, [CU.StatusHud]::IsRunning, [CU.StatusHud]::IsVisible, [CU.DaemonScheduler]::RestoreCursorEnabled, [CU.DaemonScheduler]::RestoreFocusEnabled))
         $writer.WriteLine("preempt: " + [CU.UserPreempt]::StatusSummary())
         foreach ($ln in ([CU.DaemonScheduler]::ListLeases() -split "`n")) { $writer.WriteLine($ln) }
         continue
@@ -674,6 +682,7 @@ finally {
   if ('CU.StatusHud' -as [type]) { [CU.StatusHud]::Stop() }
   if ('CU.UserPreempt' -as [type]) { [CU.UserPreempt]::Stop() }
   Remove-Item -Path $pidFile -ErrorAction SilentlyContinue
+  Remove-Item -Path $fingerprintFile -ErrorAction SilentlyContinue
   Write-Log 'daemon stopped'
   try { $mutex.ReleaseMutex() } catch {}
   $mutex.Dispose()
