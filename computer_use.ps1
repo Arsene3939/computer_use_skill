@@ -1008,8 +1008,27 @@ switch ($Action) {
     $tmp = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'cu_exec_' + [Guid]::NewGuid().ToString('N') + '.txt')
     $psi = New-Object Diagnostics.ProcessStartInfo 'cmd.exe', ('/d /s /c "' + $Text + ' > "' + $tmp + '" 2>&1"')
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    [CU.UserPreempt]::ThrowIfAborted()
     $p = [Diagnostics.Process]::Start($psi)
-    if (-not $p.WaitForExit([int]($Timeout * 1000))) { try { $p.Kill() } catch {}; throw "exec timeout after $Timeout s" }
+    $exitCode = -1
+    try {
+      $execDeadline = (Get-Date).AddSeconds($Timeout)
+      while (-not $p.WaitForExit(100)) {
+        if ([CU.UserPreempt]::IsAborted) {
+          try { $p.Kill(); $p.WaitForExit(500) | Out-Null } catch {}
+          Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
+          [CU.UserPreempt]::ThrowIfAborted()
+        }
+        if ((Get-Date) -ge $execDeadline) {
+          try { $p.Kill(); $p.WaitForExit(500) | Out-Null } catch {}
+          Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
+          throw "exec timeout after $Timeout s"
+        }
+      }
+      $exitCode = $p.ExitCode
+    } finally {
+      if ($p) { $p.Dispose() }
+    }
     $o = ''
     try {
       $fs = New-Object IO.FileStream($tmp, 'Open', 'Read', 'ReadWrite,Delete')
@@ -1017,7 +1036,7 @@ switch ($Action) {
       Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
     } catch {}
     if ($o) { Write-Output $o }
-    Write-Output "exit=$($p.ExitCode)"
+    Write-Output "exit=$exitCode"
   }
 
   'wait_for' {

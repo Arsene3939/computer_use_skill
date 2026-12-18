@@ -1076,6 +1076,40 @@ public class NativeSchedulerTestSuite {
       Assert(UserPreempt.PreemptCount == 0, "count must stay 0 in strict mode");
     });
 
+    // Scenario 70: Headless exec (emulator CLI) and headless UIA bypass Input Lock and UserPreempt wait
+    RunScenario(70, "Headless exec and UIA commands bypass Input Lock and UserPreempt wait while GUI writes still require both", delegate () {
+      string[] headlessBatch = {
+        "exec -Text 'C:\\LDPlayer\\LDPlayer9\\ld.exe -s 0 input tap 500 500' -Timeout 15",
+        "screenshot -NoGrid -Display primary",
+        "uia_invoke -Name 'Submit'",
+        "uia_set_value -Name 'Search' -Text 'hi'",
+        "uia_toggle -Name 'Mute'"
+      };
+      for (int i = 0; i < headlessBatch.Length; i++) {
+        Assert(!DaemonScheduler.CommandNeedsUserPreemptWait(headlessBatch[i]),
+          "headless/RO command must not wait on UserPreempt: " + headlessBatch[i]);
+      }
+      Assert(DaemonScheduler.IsHeadlessCommand(headlessBatch[0]), "exec must be classified as headless");
+      Assert(!DaemonScheduler.IsHeadlessUiaCommand(headlessBatch[0]), "exec is non-UIA headless");
+      Assert(DaemonScheduler.IsHeadlessCommand(headlessBatch[2]), "uia_invoke must be classified as headless");
+      Assert(!DaemonScheduler.BatchNeedsInputLock(headlessBatch), "pure headless/RO batch must not require Input Lock");
+
+      // Mixed batch with GUI write still requires Input Lock and UserPreempt wait on the GUI step
+      string[] mixed = { headlessBatch[0], "click -X 100 -Y 200" };
+      Assert(DaemonScheduler.BatchNeedsInputLock(mixed), "mixed exec+click batch must require Input Lock");
+      Assert(DaemonScheduler.CommandNeedsUserPreemptWait(mixed[1]), "click must still wait on UserPreempt");
+      Assert(!DaemonScheduler.CommandNeedsUserPreemptWait(mixed[0]), "exec step itself does not wait on UserPreempt");
+      Assert(!DaemonScheduler.CommandNeedsUserPreemptWait(""), "empty command must not wait on UserPreempt");
+      Assert(!DaemonScheduler.CommandNeedsUserPreemptWait(null), "null command must not wait on UserPreempt");
+
+      // Headless UIA still honors Emergency Abort immediately
+      UserPreempt.TriggerAbort("test headless uia abort");
+      bool uiaAborted = false;
+      try { Uia.InvokePatternAction(null, "Submit", null, 0, 0, 1920, 1080); }
+      catch (OperationCanceledException ex) { uiaAborted = ex.Message.IndexOf("ABORTED_BY_USER") >= 0; }
+      Assert(uiaAborted, "Uia.InvokePatternAction must still throw ABORTED_BY_USER when aborted");
+    });
+
     Console.WriteLine(string.Format("\nSUMMARY: {0} passed, {1} failed (total {2})", _passed, _failed, _passed + _failed));
     return _failed == 0 ? 0 : 1;
   }
