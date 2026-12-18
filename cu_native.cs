@@ -767,6 +767,10 @@ public static class DaemonScheduler {
     "uia_invoke", "uia_set_value", "uia_toggle"
   };
 
+  static readonly HashSet<string> HeadlessNonInputActions = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+    "exec"
+  };
+
   public static bool RestoreCursorEnabled {
     get { return _restoreCursorEnabled; }
     set { _restoreCursorEnabled = value; }
@@ -844,12 +848,22 @@ public static class DaemonScheduler {
     return HeadlessUiaActions.Contains(FirstToken(cmdLine));
   }
 
+  public static bool IsHeadlessCommand(string cmdLine) {
+    string action = FirstToken(cmdLine);
+    return HeadlessUiaActions.Contains(action) || HeadlessNonInputActions.Contains(action);
+  }
+
+  public static bool CommandNeedsUserPreemptWait(string cmdLine) {
+    if (string.IsNullOrWhiteSpace(cmdLine)) return false;
+    return !IsReadOnlyCommand(cmdLine) && !IsHeadlessCommand(cmdLine);
+  }
+
   public static bool BatchNeedsInputLock(string[] cmds) {
     if (cmds == null) return false;
     for (int i = 0; i < cmds.Length; i++) {
       string c = cmds[i];
       if (string.IsNullOrWhiteSpace(c)) continue;
-      if (!IsReadOnlyCommand(c) && !IsHeadlessUiaCommand(c)) return true;
+      if (!IsReadOnlyCommand(c) && !IsHeadlessCommand(c)) return true;
     }
     return false;
   }
@@ -1911,7 +1925,7 @@ public static class Uia {
   }
 
   public static string InvokePatternAction(string windowFilter, string name, string controlType, int l, int t, int r, int b) {
-    UserPreempt.WaitIfPreempted();
+    UserPreempt.ThrowIfAborted();
     string desc;
     var el = FindLiveElement(windowFilter, name, controlType, l, t, r, b, out desc);
     object pat;
@@ -1922,7 +1936,7 @@ public static class Uia {
   }
 
   public static string SetValuePatternAction(string windowFilter, string name, string controlType, string value, int l, int t, int r, int b) {
-    UserPreempt.WaitIfPreempted();
+    UserPreempt.ThrowIfAborted();
     string desc;
     var el = FindLiveElement(windowFilter, name, controlType, l, t, r, b, out desc);
     object pat;
@@ -1935,7 +1949,7 @@ public static class Uia {
   }
 
   public static string TogglePatternAction(string windowFilter, string name, string controlType, int l, int t, int r, int b) {
-    UserPreempt.WaitIfPreempted();
+    UserPreempt.ThrowIfAborted();
     string desc;
     var el = FindLiveElement(windowFilter, name, controlType, l, t, r, b, out desc);
     object pat;

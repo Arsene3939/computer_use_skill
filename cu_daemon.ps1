@@ -295,7 +295,7 @@ $workerScript = {
     $leaseErr = $null
     if ($needsInputLock) {
       foreach ($c in $cmdArray) {
-        if ([CU.DaemonScheduler]::IsReadOnlyCommand($c) -or [CU.DaemonScheduler]::IsHeadlessUiaCommand($c)) { continue }
+        if ([CU.DaemonScheduler]::IsReadOnlyCommand($c) -or [CU.DaemonScheduler]::IsHeadlessCommand($c)) { continue }
         $cAgent = Get-ArgVal $c 'AgentId'
         if (-not $cAgent) { $cAgent = $batchAgent }
         $cDisp = Resolve-DisplayKey (Get-ArgVal $c 'Display')
@@ -524,9 +524,8 @@ $workerScript = {
         break
       }
 
-      # Pause before every non-read-only command if physical user input triggered the preempt lock.
-      $isReadOnly = [CU.DaemonScheduler]::IsReadOnlyCommand($trimmed)
-      if (-not $isReadOnly) {
+      # Pause before GUI input commands if user input triggered the preempt lock (skip read-only & headless exec/UIA).
+      if ([CU.DaemonScheduler]::CommandNeedsUserPreemptWait($trimmed)) {
         try {
           [CU.UserPreempt]::WaitIfPreempted(-1, $onPreemptBeat, 5000) | Out-Null
         } catch [TimeoutException] {
