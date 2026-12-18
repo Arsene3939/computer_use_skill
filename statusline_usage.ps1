@@ -1,8 +1,10 @@
 # Claude Code statusLine command.
 # Caches subscription rate-limit usage (5h / weekly) to state\usage.json so agents can read it
 # (task_timer.ps1), and prints a short status line.
-# settings.json: "statusLine": {"type":"command","command":"powershell -NoProfile -ExecutionPolicy Bypass -File D:/program_file/computer_use_skill/statusline_usage.ps1"}
+# settings.json: "statusLine": {"type":"command","command":"powershell -NoProfile -ExecutionPolicy Bypass -File D:/Agent/computer_use_skill/statusline_usage.ps1 -Mirror D:/Agent/game_translator_skill/state"}
+# -Mirror: extra state dirs (comma/semicolon separated) that also get a copy of usage.json
 # rate_limits is only sent for claude.ai Pro/Max subscribers, after the first API response of a session.
+param([string]$Mirror)
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::InputEncoding = [Text.Encoding]::UTF8
 $j = [Console]::In.ReadToEnd() | ConvertFrom-Json
@@ -15,6 +17,10 @@ if ($rl -and ($rl.five_hour -or $rl.seven_day)) {
     $tmp = Join-Path $dir ("usage.{0}.tmp" -f $PID)
     $o | ConvertTo-Json -Depth 5 -Compress | Set-Content -Encoding UTF8 $tmp
     Move-Item -Force $tmp (Join-Path $dir 'usage.json')
+    if (Test-Path $tmp) { Remove-Item -Force $tmp }
+    foreach ($m in ($Mirror -split '[,;]' | Where-Object { $_ })) {
+        if (Test-Path $m) { Copy-Item -Force (Join-Path $dir 'usage.json') (Join-Path $m 'usage.json') }
+    }
 }
 
 function Format-Pct($w) { if ($w -and $null -ne $w.used_percentage) { '{0:0}%' -f [double]$w.used_percentage } else { '-' } }

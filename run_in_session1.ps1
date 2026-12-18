@@ -14,13 +14,14 @@
   .\run_in_session1.ps1 click -X 100 -Y 200                 # one command, same args as computer_use.ps1
   .\run_in_session1.ps1 -Batch "click_text -Text '開始'" "wait_stable" "screenshot -Scale 0.5"
   .\run_in_session1.ps1 -AgentId worker1 -TimeoutSec 90 -Batch "snapshot -Display 1" "click -Label 3 -Display 1"
-  .\run_in_session1.ps1 -Daemon status|start|stop|restart   # restart after editing cu_native.cs
+  .\run_in_session1.ps1 -Daemon status|check|start|stop|restart   # check/restart after editing cu_daemon.ps1 or cu_native.cs
 #>
 $ErrorActionPreference = 'Stop'
 $dir = $PSScriptRoot
 $pipeName = 'cu_daemon'
 $taskName = 'ClaudeComputerUse_Daemon'
 $pidFile = Join-Path $dir 'state\daemon.pid'
+$fingerprintFile = Join-Path $dir 'state\daemon_fingerprint.json'
 $singletonMutex = 'Global\cu_daemon_singleton'
 
 function Test-DaemonAlive {
@@ -54,6 +55,7 @@ function Stop-HungDaemon {
     try { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue } catch {}
   }
   Remove-Item -Path $pidFile -ErrorAction SilentlyContinue
+  Remove-Item -Path $fingerprintFile -ErrorAction SilentlyContinue
   $waitEnd = (Get-Date).AddSeconds(3)
   while ((Get-Date) -lt $waitEnd -and (Test-DaemonAlive)) { Start-Sleep -Milliseconds 100 }
 }
@@ -154,52 +156,139 @@ function ConvertTo-Arg([string]$s) {
 
 # Parse client-level options while preserving full backward compatibility with positional computer_use args.
 $timeoutSec = 60
+$cfgLoader = Join-Path $dir 'cu_config.ps1'
+if (Test-Path -LiteralPath $cfgLoader) {
+  try {
+    . $cfgLoader
+    $cuCfg = Get-CUConfig $dir
+    if ($cuCfg.daemon.read_timeout_sec -and [int]$cuCfg.daemon.read_timeout_sec -ge 5) {
+      $timeoutSec = [int]$cuCfg.daemon.read_timeout_sec
+    }
+  } catch {}
+}
+function Get-DaemonOutdatedMessage {
+  if (-not (Test-DaemonAlive)) { return $null }
+  if (-not (Get-Command Test-CUDaemonUpToDate -ErrorAction SilentlyContinue)) { return $null }
+  $chk = Test-CUDaemonUpToDate $dir
+  if ($chk.up_to_date) { return $null }
+  $pidText = if ($null -ne $chk.running_pid) { "$($chk.running_pid)" } else { 'unknown' }
+  $changedText = ($chk.changed_files -join ', ')
+  return "ERROR: DAEMON_OUTDATED: running daemon (pid=$pidText) is older than disk files ($changedText). Ask the user to restart the daemon with administrator privileges: run_in_session1.ps1 -Daemon restart"
+}
+
 $clientAgentId = ''
 $clientDisplay = ''
 $clientRestoreCursor = $false
 $clientRestoreFocus = $false
 $clientStrictPreempt = $false
 $forceDaemon = $false
+$hadClientOpts = $false
 $cleanArgs = New-Object Collections.Generic.List[string]
 for ($i = 0; $i -lt $args.Count; $i++) {
   $a = "$($args[$i])"
   if ($a -ieq '-TimeoutSec' -and ($i + 1) -lt $args.Count) {
     $timeoutSec = [Math]::Max(5, [int]$args[++$i])
+    $hadClientOpts = $true
   } elseif ($a -ieq '-WaitSec' -and ($i + 1) -lt $args.Count) {
     # legacy option from the per-call task bridge: use as read timeout if larger than default
     $w = [int]$args[++$i]
     if ($w -gt $timeoutSec) { $timeoutSec = $w }
+    $hadClientOpts = $true
   } elseif ($a -ieq '-UseDaemon') {
     $forceDaemon = $true
+    $hadClientOpts = $true
   } elseif ($a -ieq '-RestoreCursor' -and $cleanArgs.Count -eq 0) {
     $clientRestoreCursor = $true
+    $hadClientOpts = $true
   } elseif ($a -ieq '-RestoreFocus' -and $cleanArgs.Count -eq 0) {
     $clientRestoreFocus = $true
+    $hadClientOpts = $true
   } elseif ($a -ieq '-StrictPreemptGuard' -and $cleanArgs.Count -eq 0) {
     $clientStrictPreempt = $true
+    $hadClientOpts = $true
   } elseif ($a -ieq '-AgentId' -and ($i + 1) -lt $args.Count -and $cleanArgs.Count -eq 0) {
     $clientAgentId = "$($args[++$i])"
     $forceDaemon = $true
+    $hadClientOpts = $true
   } elseif ($a -ieq '-Display' -and ($i + 1) -lt $args.Count -and $cleanArgs.Count -eq 0) {
     $clientDisplay = "$($args[++$i])"
+    $hadClientOpts = $true
   } else {
     $cleanArgs.Add($a)
   }
 }
-$args = $cleanArgs.ToArray()
+$parsedArgs = $cleanArgs.ToArray()
 
 # already on the interactive desktop -> direct call unless -Batch / -Daemon / -UseDaemon / -AgentId / __* control command
-if (-not $forceDaemon -and [Diagnostics.Process]::GetCurrentProcess().SessionId -ne 0 -and $args.Count -and $args[0] -notin '-Batch', '-Daemon' -and $args[0] -notlike '__*') {
-  & (Join-Path $dir 'computer_use.ps1') @args
+if (-not $forceDaemon -and [Diagnostics.Process]::GetCurrentProcess().SessionId -ne 0 -and $parsedArgs.Count -and $parsedArgs[0] -notin '-Batch', '-Daemon' -and $parsedArgs[0] -notlike '__*') {
+  $outdatedMsg = Get-DaemonOutdatedMessage
+  if ($outdatedMsg) {
+    Write-Output $outdatedMsg
+    exit 3
+  }
+  $cuScript = Join-Path $dir 'computer_use.ps1'
+  if (-not $hadClientOpts) {
+    # Pass untouched automatic $args so PowerShell preserves native named parameter binding
+    & $cuScript @args
+    return
+  }
+  # Client-level options were stripped; rebuild named/positional splats using computer_use.ps1 parameter metadata
+  $cuParams = (Get-Command $cuScript).Parameters
+  $namedParams = @{}
+  $posParams = New-Object Collections.Generic.List[object]
+  for ($j = 0; $j -lt $parsedArgs.Count; $j++) {
+    $tok = $parsedArgs[$j]
+    if ($tok -match '^-([A-Za-z_]\w*):(.*)$' -and $cuParams.ContainsKey($Matches[1])) {
+      $pName = $Matches[1]; $pVal = $Matches[2]
+      if ($cuParams[$pName].SwitchParameter) {
+        $namedParams[$pName] = ($pVal -match '^(?i)(true|1|on|\$true)$')
+      } else {
+        $namedParams[$pName] = $pVal
+      }
+    } elseif ($tok -match '^-([A-Za-z_]\w*)$' -and $cuParams.ContainsKey($Matches[1])) {
+      $pName = $Matches[1]
+      if ($cuParams[$pName].SwitchParameter) {
+        $namedParams[$pName] = $true
+      } elseif (($j + 1) -lt $parsedArgs.Count) {
+        $namedParams[$pName] = $parsedArgs[++$j]
+      } else {
+        $posParams.Add($tok)
+      }
+    } else {
+      $posParams.Add($tok)
+    }
+  }
+  if ($clientDisplay -and -not $namedParams.ContainsKey('Display')) { $namedParams['Display'] = $clientDisplay }
+  if ($clientRestoreCursor) { $namedParams['RestoreCursor'] = $true }
+  if ($clientRestoreFocus) { $namedParams['RestoreFocus'] = $true }
+  if ($clientStrictPreempt) { $namedParams['StrictPreemptGuard'] = $true }
+  $posArr = $posParams.ToArray()
+  & $cuScript @namedParams @posArr
   return
 }
 
-if ($args.Count -ge 2 -and $args[0] -eq '-Daemon') {
-  switch ($args[1]) {
+if ($parsedArgs.Count -ge 2 -and $parsedArgs[0] -eq '-Daemon') {
+  switch ($parsedArgs[1]) {
+    'check' {
+      if (-not (Test-DaemonAlive)) { 'daemon not running (up_to_date on next start)'; break }
+      $outdatedMsg = Get-DaemonOutdatedMessage
+      if ($outdatedMsg) {
+        Write-Output $outdatedMsg
+        exit 3
+      }
+      $chk = Test-CUDaemonUpToDate $dir
+      $pidText = if ($null -ne $chk.running_pid) { "$($chk.running_pid)" } else { 'unknown' }
+      "daemon ok (pid=$pidText up_to_date=True)"
+    }
     'status' {
       if (-not (Test-DaemonAlive)) { 'daemon not running'; break }
       try { $r = Send-Request @('__status') 2000 10; if ($r) { $r } else { 'daemon not running' } }
       catch { "daemon busy or unresponsive: $($_.Exception.Message)" }
+      $outdatedMsg = Get-DaemonOutdatedMessage
+      if ($outdatedMsg) {
+        Write-Output $outdatedMsg
+        exit 3
+      }
     }
     'start' { if (-not (Test-DaemonAlive)) { Start-Daemon }; 'daemon running' }
     'stop' {
@@ -218,8 +307,24 @@ if ($args.Count -ge 2 -and $args[0] -eq '-Daemon') {
   return
 }
 
-$lines = if ($args.Count -and $args[0] -eq '-Batch') { @($args | Select-Object -Skip 1) }
-else { , ((@($args) | ForEach-Object { ConvertTo-Arg "$_" }) -join ' ') }
+$lines = if ($parsedArgs.Count -and $parsedArgs[0] -eq '-Batch') { @($parsedArgs | Select-Object -Skip 1) }
+else { , ((@($parsedArgs) | ForEach-Object { ConvertTo-Arg "$_" }) -join ' ') }
+
+# Fail fast if a running daemon is older than cu_daemon.ps1 / cu_native.cs on disk (exempt lifecycle/inspection controls)
+$allExemptControl = ($lines.Count -gt 0)
+foreach ($ln in $lines) {
+  if ($ln.Trim() -notmatch '^(__stop|__ping|__status|__abort|__abort_status|__abort_clear|__leases|__release|__unlock)(\s|$)') {
+    $allExemptControl = $false
+    break
+  }
+}
+if (-not $allExemptControl) {
+  $outdatedMsg = Get-DaemonOutdatedMessage
+  if ($outdatedMsg) {
+    Write-Output $outdatedMsg
+    exit 3
+  }
+}
 
 if ($clientAgentId) {
   $quotedAgent = ConvertTo-Arg $clientAgentId

@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
   Jittered automation helper for Wuthering Waves "第二索拉：未名之夢" (第二ソラリス：題なき夢).
-  Always routes through <cu_skill_root>\run_in_session1.ps1 (resolved via $PSScriptRoot) on the primary monitor.
+  Always routes through <cu_skill_root>\run_in_session1.ps1 (resolved via $PSScriptRoot); target monitor via -Display (default primary).
 
 .DESCRIPTION
   Supports realistic human-like random jitter on click coordinates, key hold durations (125-185 ms),
@@ -37,6 +37,8 @@ param(
     [switch]$StopOnPopup,
     [switch]$Start,
     [switch]$NoActivate,
+    # Target display (primary | <index>); 2560x1440 logical coords are scaled to it and offset by its origin
+    [string]$Display = 'primary',
     [string]$ScreenshotOut = ''
 )
 
@@ -49,6 +51,7 @@ if (-not $ScreenshotOut) {
 
 function Invoke-CU {
     param([string[]]$Cmds)
+    $Cmds = @($Cmds | ForEach-Object { if ($_ -match '\s-Display\s' -or $_ -match '^wait\s') { $_ } else { "$_ -Display $Display" } })
     if ($Cmds.Count -eq 1) {
         $argStr = $Cmds[0]
         $out = & powershell -ExecutionPolicy Bypass -File $RunScript -Batch $argStr 2>&1
@@ -65,26 +68,29 @@ function Get-Rand {
 }
 
 function Get-PrimaryScale {
-    $raw = Invoke-CU @('screen_size')
-    $w = 2560; $h = 1440
-    if ($raw -match '\[primary\]:\s*\(\d+,\d+\)-\(\d+,\d+\)\s+(\d+)x(\d+)') {
-        $w = [int]$Matches[1]
-        $h = [int]$Matches[2]
+    $raw = Invoke-CU @('screen_size -Display all')
+    $ox = 0; $oy = 0; $w = 2560; $h = 1440
+    $pat = if ($Display -eq 'primary') { '\[primary\]' } else { "^display $Display\s" }
+    foreach ($ln in ($raw -split "`r?`n")) {
+        if ($ln -match $pat -and $ln -match '\((-?\d+),(-?\d+)\)-\((-?\d+),(-?\d+)\)\s+(\d+)x(\d+)') {
+            $ox = [int]$Matches[1]; $oy = [int]$Matches[2]; $w = [int]$Matches[5]; $h = [int]$Matches[6]
+            break
+        }
     }
-    return @{ W = $w; H = $h; SX = ($w / 2560.0); SY = ($h / 1440.0) }
+    return @{ OX = $ox; OY = $oy; W = $w; H = $h; SX = ($w / 2560.0); SY = ($h / 1440.0) }
 }
 
-function Scale-X([double]$vx, $sc) { return [int][Math]::Round($vx * $sc.SX) }
-function Scale-Y([double]$vy, $sc) { return [int][Math]::Round($vy * $sc.SY) }
+function Scale-X([double]$vx, $sc) { return $sc.OX + [int][Math]::Round($vx * $sc.SX) }
+function Scale-Y([double]$vy, $sc) { return $sc.OY + [int][Math]::Round($vy * $sc.SY) }
 function Scale-Rect([int]$rx, [int]$ry, [int]$rw, [int]$rh, $sc) {
-    return "$(Scale-X $rx $sc),$(Scale-Y $ry $sc),$(Scale-X $rw $sc),$(Scale-Y $rh $sc)"
+    return "$(Scale-X $rx $sc),$(Scale-Y $ry $sc),$([int][Math]::Round($rw * $sc.SX)),$([int][Math]::Round($rh * $sc.SY))"
 }
 
 function Normalize-Ocr([string]$raw) {
     if (-not $raw) { return '' }
     $lines = @()
     foreach ($ln in ($raw -split "`r?`n")) {
-        if ($ln -match '^"(.+)"\s*@\s*\((\d+),(\d+)\)') {
+        if ($ln -match '^"(.+)"\s*@\s*\((-?\d+),(-?\d+)\)') {
             $lines += ($Matches[1] -replace '\s+', '')
         }
     }
@@ -109,8 +115,8 @@ function Get-OcrRaw([int]$rx, [int]$ry, [int]$rw, [int]$rh, $sc, [int]$scale = 1
 function Do-JitterClick([int]$vx, [int]$vy, [int]$jit, $sc) {
     $dx = Get-Rand (-$jit) $jit
     $dy = Get-Rand (-$jit) $jit
-    $tx = [Math]::Max(5, [Math]::Min($sc.W - 5, (Scale-X $vx $sc) + $dx))
-    $ty = [Math]::Max(5, [Math]::Min($sc.H - 5, (Scale-Y $vy $sc) + $dy))
+    $tx = [Math]::Max($sc.OX + 5, [Math]::Min($sc.OX + $sc.W - 5, (Scale-X $vx $sc) + $dx))
+    $ty = [Math]::Max($sc.OY + 5, [Math]::Min($sc.OY + $sc.H - 5, (Scale-Y $vy $sc) + $dy))
     $pause = Get-Rand 190 380
     $null = Invoke-CU @("click -X $tx -Y $ty", "wait -Ms $pause")
     return "click($tx,$ty)"
@@ -154,7 +160,7 @@ function Inspect-ScreenState($sc) {
     foreach ($ln in ($raw -split "`r?`n")) {
         if ($ln -match '^### \[(\d+)\]') {
             $idx = [int]$Matches[1] - 1
-        } elseif ($idx -ge 0 -and $idx -lt 7 -and $ln -match '^"(.+)"\s*@\s*\((\d+),(\d+)\)') {
+        } elseif ($idx -ge 0 -and $idx -lt 7 -and $ln -match '^"(.+)"\s*@\s*\((-?\d+),(-?\d+)\)') {
             $parts[$idx] += (($Matches[1] -replace '\s+', '') + ' ')
         }
     }

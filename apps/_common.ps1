@@ -35,6 +35,24 @@ function Write-CUHeartbeat([string]$HeartbeatFile, [string]$ScriptName, [datetim
   } catch {}
 }
 
+function Get-CULeaseConfig([string]$RepoRoot) {
+  $ttl = 90
+  $renew = 20
+  if ($RepoRoot) {
+    $loader = Join-Path $RepoRoot 'cu_config.ps1'
+    if (Test-Path -LiteralPath $loader) {
+      try {
+        . $loader
+        $c = Get-CUConfig $RepoRoot
+        if ($c.display_lease.ttl_sec -and [int]$c.display_lease.ttl_sec -ge 15) { $ttl = [int]$c.display_lease.ttl_sec }
+        if ($c.display_lease.renew_interval_sec -and [int]$c.display_lease.renew_interval_sec -ge 5) { $renew = [int]$c.display_lease.renew_interval_sec }
+      } catch {}
+    }
+  }
+  $renew = [Math]::Min($renew, [Math]::Max(5, [int][Math]::Floor($ttl / 2)))
+  return @{ TtlSec = $ttl; RenewIntervalSec = $renew }
+}
+
 function Enter-CUScriptSession(
   [string]$RunnerPath,
   [string]$AgentId,
@@ -65,6 +83,9 @@ function Enter-CUScriptSession(
 
     if ($text -like '*ABORTED_BY_USER*' -or ($RepoRoot -and (Test-CUAborted $RepoRoot))) {
       throw 'ABORTED_BY_USER: emergency abort triggered while acquiring display lease'
+    }
+    if ($text -like '*DAEMON_OUTDATED*') {
+      throw $text.Trim()
     }
     if ($text -match '(?m)^leased\s+display=' -and $text -notlike '*ERROR:*' -and $text -notlike '*DISPLAY_LEASE_CONFLICT*') {
       $script:CU_LastLeaseRenew = Get-Date
@@ -117,6 +138,9 @@ function Renew-CUScriptSession(
   }
   if ($text -like '*ABORTED_BY_USER*') {
     throw 'ABORTED_BY_USER: emergency abort triggered during lease renewal'
+  }
+  if ($text -like '*DAEMON_OUTDATED*') {
+    throw $text.Trim()
   }
   if ($text -like '*DISPLAY_LEASE_CONFLICT*') {
     throw "DISPLAY_LEASE_CONFLICT: lost display '$Display' lease during renewal ($text)"
@@ -183,6 +207,9 @@ function Invoke-CUBatch(
 
     if ($text -like '*ABORTED_BY_USER*' -or ($RepoRoot -and (Test-CUAborted $RepoRoot))) {
       throw 'ABORTED_BY_USER: emergency abort triggered by user'
+    }
+    if ($text -like '*DAEMON_OUTDATED*') {
+      throw $text.Trim()
     }
 
     $transient = ($text -match '(?m)^ERROR:.*(DAEMON_BUSY_TIMEOUT|DAEMON_READ_TIMEOUT|pipe is broken|broken pipe|cannot connect|client request read timeout)')
