@@ -15,6 +15,7 @@ computer_use_skill/
 ├─ install.ps1              # 一鍵建立各 Agent skill Junction 並初始化 local\preference.md
 ├─ preference.example.md    # 個人偏好範本
 ├─ apps/                    # 各 App／遊戲的通用操作指南與腳本（不含個人帳號資訊）
+│  ├─ blue_archive/
 │  ├─ honkai_star_rail/
 │  ├─ hoyoplay/
 │  ├─ mspaint/
