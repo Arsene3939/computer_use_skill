@@ -97,8 +97,12 @@ function Enter-CUScriptSession(
             Exit-CUScriptSession $RunnerPath $AgentId $Display
             throw 'ABORTED_BY_USER: emergency abort triggered during window handoff'
           }
+          if ($actOut -like '*DAEMON_OUTDATED*') {
+            Exit-CUScriptSession $RunnerPath $AgentId $Display
+            throw $actOut.Trim()
+          }
         } catch {
-          if ($_.Exception.Message -like '*ABORTED_BY_USER*') {
+          if ($_.Exception.Message -like '*ABORTED_BY_USER*' -or $_.Exception.Message -like '*DAEMON_OUTDATED*') {
             Exit-CUScriptSession $RunnerPath $AgentId $Display
             throw
           }

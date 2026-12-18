@@ -95,7 +95,7 @@ function Get-CUConfig([string]$RepoRoot) {
 $script:CU_DaemonWatchedFiles = @('cu_daemon.ps1', 'cu_native.cs')
 
 function Get-CUFileSha256([string]$FilePath) {
-  if (-not (Test-Path -LiteralPath $FilePath)) { return '' }
+  if (-not $FilePath -or -not (Test-Path -LiteralPath $FilePath)) { return '' }
   $sha = [System.Security.Cryptography.SHA256]::Create()
   try {
     $bytes = [System.IO.File]::ReadAllBytes($FilePath)
