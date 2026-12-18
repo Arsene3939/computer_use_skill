@@ -1,4 +1,4 @@
-﻿param([int[]]$Instances = @(0, 1), [int]$MaxMinutes = 25)
+﻿param([int[]]$Instances = @(0, 2), [int]$MaxMinutes = 25)
 # ステラソラ / 星塔旅人：連合大捕物帖「救援参加／協助討伐」per-server Android loop (ld input tap + screencap OCR via ss_lib;
 # no mouse, works with the synchronizer on/off/broken). Start with both servers on the rescue list.
 # Each tick per server: friend prompt -> キャンセル; result/popup -> tap blank; 戦闘開始/出戰 -> tap; rescue list -> row + 救援参加

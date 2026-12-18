@@ -96,7 +96,7 @@ def get_emu_rects():
         if not m:
             continue
         rc = Rect(*map(int, m.groups()))
-        if "雷電模擬器" in line:
+        if "雷電模擬器" in line or re.match(r"^\s*\*?\s*日\s+", line):
             jp = rc
         elif re.match(r"^\s*\*?\s*台\s+", line):
             tw = rc

@@ -12,7 +12,7 @@ the instance's shared Pictures folder) scaled to 1600x900, and taps go through
 
 Must run in the interactive desktop session (ldconsole cannot see emulators from
 Session 0). Usage:
-    python launch.py [--instances 0,1] [--no-sync] [--timeout 1200] [--no-pause]
+    python launch.py [--instances 0,2] [--no-sync] [--timeout 1200] [--no-pause]
 """
 import argparse
 import ctypes
@@ -378,7 +378,7 @@ def default_ld_dir():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ld-dir", default=default_ld_dir())
-    ap.add_argument("--instances", default="0,1",
+    ap.add_argument("--instances", default="0,2",
                     help="comma-separated LDPlayer indices; first = top-right window and sync master")
     ap.add_argument("--timeout", type=int, default=1200, help="seconds allowed for reaching the lobby")
     ap.add_argument("--no-sync", action="store_true", help="do not turn on the synchronizer")

@@ -5,7 +5,10 @@
 # computer_use daemon (`exec` / `ocr -Image` actions of computer_use.ps1).
 #
 # Coordinates are in a 1600x900 base (scaled to each instance's real resolution from `ldconsole list2`).
-# Instances: 0 = JP (OCR lang ja), 1 = TW (OCR default = zh-Hant). Override with $SS_Lang before dot-sourcing.
+# Instances: SS-Init detects each instance's server from its installed package (com.YoStarJP.* -> JP / OCR
+# lang ja, com.Stargazer.* -> TW / OCR default zh-Hant), so any index works (layout since 2026-12-18: 0 = JP, 2 = TW, 1 = Blue Archive only;
+# a server on a non-default index is logged as e.g. "TW#3"). Fallback when detection fails: 0 = JP, 2 = TW. A $SS_Lang hashtable set before
+# dot-sourcing pins the OCR language per index.
 
 $ErrorActionPreference = 'Stop'
 $script:SS_Root   = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
@@ -14,14 +17,31 @@ $script:SS_LdDir  = if ($env:LDPLAYER_DIR) { $env:LDPLAYER_DIR } else {
   @('C:\LDPlayer\LDPlayer9', 'F:\LDPlayer\LDPlayer9', 'D:\LDPlayer\LDPlayer9') | Where-Object { Test-Path (Join-Path $_ 'ldconsole.exe') } | Select-Object -First 1
 }
 if (-not $script:SS_LdDir) { $script:SS_LdDir = 'C:\LDPlayer\LDPlayer9' }
-if (-not $SS_Lang) { $script:SS_Lang = @{ 0 = 'ja'; 1 = '' } }
-$script:SS_Names  = @{ 0 = 'JP'; 1 = 'TW' }
+$script:SS_LangFixed = [bool]$SS_Lang
+if (-not $SS_Lang) { $script:SS_Lang = @{ 0 = 'ja'; 2 = '' } }
+$script:SS_Names  = @{ 0 = 'JP'; 2 = 'TW' }
+$script:SS_Pkg    = @{}
 $script:SS_Res    = @{}
 $script:SS_Pics   = @{}
 
+# $env:SS_AGENT_ID (optional): agent id passed to the daemon, so calls pass while this agent holds a Display Lease.
+# `exec` counts as a write command in the daemon: it takes the input lock (serialized with every other agent's
+# GUI batches) and is refused with DISPLAY_LEASE_DENIED while another agent leases the primary display
+# -> wait and retry (leases of other agents are short). ABORTED_BY_USER -> exit 9 at once (no retry).
+$script:SS_Agent = $env:SS_AGENT_ID
 function Invoke-CU([string[]]$Batch) {
-  try { $out = & $SS_Runner -Batch @Batch 2>&1 } catch { $out = "ERROR: $_" }
-  return (($out | ForEach-Object { "$_" }) -join "`n")
+  for ($try = 0; ; $try++) {
+    try {
+      $out = if ($SS_Agent) { & $SS_Runner -AgentId $SS_Agent -Batch @Batch 2>&1 } else { & $SS_Runner -Batch @Batch 2>&1 }
+    } catch { $out = "ERROR: $_" }
+    $s = (($out | ForEach-Object { "$_" }) -join "`n")
+    if ($s -match 'ABORTED_BY_USER') { Write-Host 'ERROR: ABORTED_BY_USER'; Write-Host 'RESULT: ABORTED'; exit 9 }
+    if ($s -match 'DISPLAY_LEASE_(DENIED|CONFLICT)' -and $try -lt 120) {
+      if ($try % 10 -eq 0) { Write-Host "[$(Get-Date -Format 'HH:mm:ss')] display leased by another agent -> waiting" }
+      Start-Sleep -Milliseconds 1000; continue
+    }
+    return $s
+  }
 }
 
 function SS-Log([string]$msg) { Write-Host ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $msg) }
@@ -44,7 +64,7 @@ function SS-List {
   return $r
 }
 
-function SS-Init([int[]]$instances = @(0, 1)) {
+function SS-Init([int[]]$instances = @(0, 2)) {
   $list = SS-List
   foreach ($i in $instances) {
     if (-not $list.ContainsKey($i) -or -not $list[$i].Started) { throw "instance $i not running" }
@@ -54,7 +74,21 @@ function SS-Init([int[]]$instances = @(0, 1)) {
     if (Test-Path $cfg) { try { $pics = (Get-Content $cfg -Raw -Encoding UTF8 | ConvertFrom-Json).'statusSettings.sharedPictures' } catch {} }
     if (-not $pics) { $pics = Join-Path $env:USERPROFILE 'Documents\XuanZhi9\Pictures' }
     $SS_Pics[$i] = $pics
+    SS-DetectServer $i
   }
+}
+
+# Server of an instance from its installed Stella Sora package (index-independent).
+function SS-DetectServer([int]$i) {
+  $out = SS-Ld "ld.exe -s $i pm list packages"
+  $pkg = $out -split "`n" | Where-Object { $_ -match 'package:(\S*stellasora\S*)' } | ForEach-Object { $Matches[1] } | Select-Object -First 1
+  $srv = $null; $lang = ''
+  if ($pkg -match 'YoStarJP') { $srv = 'JP'; $lang = 'ja' } elseif ($pkg -match 'Stargazer') { $srv = 'TW' }
+  if ($srv) {
+    $SS_Pkg[$i] = $pkg
+    $SS_Names[$i] = if (($srv -eq 'JP' -and $i -eq 0) -or ($srv -eq 'TW' -and $i -eq 2)) { $srv } else { "$srv#$i" }
+    if (-not $SS_LangFixed) { $SS_Lang[$i] = $lang }
+  } elseif (-not $SS_Names.ContainsKey($i)) { $SS_Names[$i] = "#$i" }
 }
 
 function SS-Px([int]$i, [double]$x, [double]$y) {
@@ -65,6 +99,11 @@ function SS-Px([int]$i, [double]$x, [double]$y) {
 function SS-Tap([int]$i, [double]$x, [double]$y) {
   $p = SS-Px $i $x $y
   $null = SS-Ld "ld.exe -s $i input tap $($p[0]) $($p[1])"
+}
+
+function SS-Swipe([int]$i, [double]$x1, [double]$y1, [double]$x2, [double]$y2, [int]$ms = 800) {
+  $a = SS-Px $i $x1 $y1; $b = SS-Px $i $x2 $y2
+  $null = SS-Ld "ld.exe -s $i input swipe $($a[0]) $($a[1]) $($b[0]) $($b[1]) $ms"
 }
 
 function SS-Key([int]$i, [string]$key) { $null = SS-Ld "ld.exe -s $i input keyevent $key" }   # e.g. KEYCODE_BACK
