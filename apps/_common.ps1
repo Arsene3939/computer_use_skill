@@ -5,11 +5,15 @@
 #   - Enter-CUScriptSession / Renew-CUScriptSession / Exit-CUScriptSession:
 #       script-level atomic Display Lease locking with queue wait, auto-renew, and foreground handoff
 #       so multiple games can safely interleave/queue on the same monitor (or run in parallel across monitors)
+#   - Enter-CUInputLock / Renew-CUInputLock / Exit-CUInputLock:
+#       short-lived global Input Lease (__lock/__unlock) for time-critical windows (e.g. post-clear reward claim)
+#       so cross-monitor agents cannot interleave and steal focus/input until the critical section finishes
 #   - Add-CUAutoActivate: prepends 'activate -Text <win>' to write/input batches that lack a leading activate
 #   - Invoke-CUBatch: batch runner with -Display/-AgentId propagation, immediate ABORTED_BY_USER detection,
 #       and transient daemon-restart backoff retry
 
 $script:CU_LastLeaseRenew = [datetime]::MinValue
+$script:CU_LastInputLockRenew = [datetime]::MinValue
 
 function Test-CUAborted([string]$RepoRoot) {
   if (-not $RepoRoot) { return $false }
@@ -163,6 +167,73 @@ function Exit-CUScriptSession(
   $qAgent = $AgentId -replace "'", "''"
   $qDisp = $Display -replace "'", "''"
   try { $null = & $RunnerPath -Batch "__release -Agent '$qAgent' -Display '$qDisp'" 2>&1 } catch {}
+}
+
+function Enter-CUInputLock(
+  [string]$RunnerPath,
+  [string]$AgentId,
+  [string]$RepoRoot = '',
+  [int]$TtlSec = 90
+) {
+  if (-not $AgentId) { throw 'Enter-CUInputLock requires non-empty AgentId' }
+  if ($RepoRoot -and (Test-CUAborted $RepoRoot)) {
+    throw 'ABORTED_BY_USER: emergency abort active while acquiring global input lock'
+  }
+  $qAgent = $AgentId -replace "'", "''"
+  try {
+    $out = & $RunnerPath -Batch "__lock -Agent '$qAgent' -TtlSec $TtlSec" 2>&1
+    $text = ($out -join "`n")
+  } catch {
+    $text = "ERROR: $_"
+  }
+  if ($text -like '*ABORTED_BY_USER*' -or ($RepoRoot -and (Test-CUAborted $RepoRoot))) {
+    throw 'ABORTED_BY_USER: emergency abort triggered while acquiring global input lock'
+  }
+  if ($text -like '*DAEMON_OUTDATED*') {
+    throw $text.Trim()
+  }
+  if ($text -match '(?m)^locked\s+input\s+agent=' -and $text -notlike '*ERROR:*') {
+    $script:CU_LastInputLockRenew = Get-Date
+    return $true
+  }
+  return $false
+}
+
+function Renew-CUInputLock(
+  [string]$RunnerPath,
+  [string]$AgentId,
+  [int]$TtlSec = 90,
+  [int]$MinIntervalSec = 20
+) {
+  if (-not $AgentId) { return $false }
+  if (((Get-Date) - $script:CU_LastInputLockRenew).TotalSeconds -lt $MinIntervalSec) { return $true }
+  $qAgent = $AgentId -replace "'", "''"
+  try {
+    $out = & $RunnerPath -Batch "__lock -Agent '$qAgent' -TtlSec $TtlSec" 2>&1
+    $text = ($out -join "`n")
+  } catch {
+    $text = "ERROR: $_"
+  }
+  if ($text -like '*ABORTED_BY_USER*') {
+    throw 'ABORTED_BY_USER: emergency abort triggered during input lock renewal'
+  }
+  if ($text -like '*DAEMON_OUTDATED*') {
+    throw $text.Trim()
+  }
+  if ($text -match '(?m)^locked\s+input\s+agent=' -and $text -notlike '*ERROR:*') {
+    $script:CU_LastInputLockRenew = Get-Date
+    return $true
+  }
+  return $false
+}
+
+function Exit-CUInputLock(
+  [string]$RunnerPath,
+  [string]$AgentId
+) {
+  if (-not $AgentId) { return }
+  $qAgent = $AgentId -replace "'", "''"
+  try { $null = & $RunnerPath -Batch "__unlock -Agent '$qAgent'" 2>&1 } catch {}
 }
 
 function Add-CUAutoActivate([string[]]$Batch, [string]$WindowQuery) {
