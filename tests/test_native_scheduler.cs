@@ -1,4 +1,4 @@
-// Comprehensive 70-scenario test suite for CU.UserPreempt, CU.DaemonScheduler, and game-daily workflows.
+// Comprehensive 71-scenario test suite for CU.UserPreempt, CU.DaemonScheduler, and game-daily workflows.
 // C# 5 compatible. Run on Windows via .\tests\run_unit_tests.ps1 or on Linux via mcs + mono.
 using System;
 using System.Collections.Generic;
@@ -1108,6 +1108,31 @@ public class NativeSchedulerTestSuite {
       try { Uia.InvokePatternAction(null, "Submit", null, 0, 0, 1920, 1080); }
       catch (OperationCanceledException ex) { uiaAborted = ex.Message.IndexOf("ABORTED_BY_USER") >= 0; }
       Assert(uiaAborted, "Uia.InvokePatternAction must still throw ABORTED_BY_USER when aborted");
+    });
+
+    // Scenario 71: NotifySyntheticCursorPosition (SetCursorPos baseline sync) prevents false preempt on 0px/jitter refresh
+    RunScenario(71, "NotifySyntheticCursorPosition prevents false preempt after SetCursorPos jump while preserving real moves", delegate () {
+      // Seed baseline on Display 0 at (100, 100)
+      Assert(!UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 100, 100, 0x1, UserPreempt.CU_EXTRA_INFO, 1000), "seed baseline");
+      // Simulate SetCursorPos teleporting cursor to Display 1 at (2500, 500) without firing WH_MOUSE_LL
+      long seqBefore = UserPreempt.PhysicalMouseSeq;
+      UserPreempt.NotifySyntheticCursorPosition(2500, 500);
+      // Must NOT pollute physical mouse tracking state
+      Assert(!UserPreempt.HasPhysicalMouse, "NotifySyntheticCursorPosition must not set HasPhysicalMouse");
+      Assert(UserPreempt.PhysicalMouseSeq == seqBefore, "NotifySyntheticCursorPosition must not increment PhysicalMouseSeq");
+      // 0px refresh and 2px jitter at new position must NOT trigger false preempt
+      Assert(!UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 2500, 500, 0x0, IntPtr.Zero, 1010), "0px refresh after SetCursorPos must not preempt");
+      Assert(!UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 2501, 501, 0x0, IntPtr.Zero, 1020), "2px jitter after SetCursorPos must not preempt");
+      Assert(UserPreempt.PreemptCount == 0, "preempt count must stay 0");
+      // Real >=3px physical move from new baseline MUST trigger preempt and record physical coords
+      Assert(UserPreempt.HandleMouseEvent(UserPreempt.WM_MOUSEMOVE, 2505, 501, 0x0, IntPtr.Zero, 1030), "real move from synced baseline must preempt");
+      Assert(UserPreempt.PreemptCount == 1, "preempt count must be 1");
+      Assert(UserPreempt.HasPhysicalMouse && UserPreempt.LastPhysicalMouseX == 2505 && UserPreempt.LastPhysicalMouseY == 501, "physical mouse must record real move");
+      // Subsequent NotifySyntheticCursorPosition must NOT overwrite existing physical mouse coords
+      long seqAfterReal = UserPreempt.PhysicalMouseSeq;
+      UserPreempt.NotifySyntheticCursorPosition(100, 100);
+      Assert(UserPreempt.LastPhysicalMouseX == 2505 && UserPreempt.LastPhysicalMouseY == 501, "NotifySyntheticCursorPosition must not overwrite LastPhysicalMouse");
+      Assert(UserPreempt.PhysicalMouseSeq == seqAfterReal, "NotifySyntheticCursorPosition must not alter PhysicalMouseSeq");
     });
 
     Console.WriteLine(string.Format("\nSUMMARY: {0} passed, {1} failed (total {2})", _passed, _failed, _passed + _failed));
