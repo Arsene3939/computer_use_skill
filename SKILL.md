@@ -32,11 +32,11 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
   (`{ts, five_hour:{used_percentage,resets_at}, seven_day:{...}}`, mapping your windows to the closest ones),
   test it, then add your entry below. If no reliable source exists, add an entry saying so (usage = N/A).
   - Claude Code: `statusline_usage.ps1` as `statusLine` in `~/.claude/settings.json`.
+  - Antigravity (`agy`): `agy_usage.ps1` queries `agy usage --json` and writes `state\usage.json` (auto-called by `task_timer.ps1` on `-Start`/`-End`/`-Report` whenever `ANTIGRAVITY_*` env vars are present; converts `remaining_fraction` to `used_percentage`, auto-selects the active model group from `settings.json`, and records all groups so cross-group consumption is reported too; override with `-Source agy|file` or `-Group <name>`).
 - **Usage cap** ("stop at N% of 5h"): `usage_guard.ps1 -Limit N` prints `5h/week %, snapshot age, reset time`;
   exit 3 = at/over limit, 2 = no data. Call it at the start of every turn/wake-up and from long-running
   drivers before each unit of work. The Claude Code snapshot refreshes on every model response, so it is
   fresh whenever quota is actually being consumed (idle scripts don't consume it).
-  - Antigravity (`agy`): `agy_usage.ps1` queries `agy usage --json` and writes `state\usage.json` (auto-called by `task_timer.ps1` on `-Start`/`-End`/`-Report` whenever `ANTIGRAVITY_*` env vars are present; converts `remaining_fraction` to `used_percentage`, auto-selects the active model group from `settings.json`, and records all groups so cross-group consumption is reported too; override with `-Source agy|file` or `-Group <name>`).
 
 ## Fast loop
 - **Batch** several steps in one call (stops at the first error, prints ms per step):

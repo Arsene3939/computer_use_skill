@@ -2,26 +2,33 @@
 
 Talks to the computer_use daemon pipe directly (fast), analyses full-res screenshots with PIL.
 Run from Session 0 or 1:  .venv\\Scripts\\python.exe apps\\honkai_star_rail\\kitchen_bot.py [--berry 2] [--max-sec 200]
-Exit codes: 0 = shift ended (result screen), 9 = ABORTED_BY_USER, 1 = error/timeout.
+Exit codes: 0 = shift ended (result screen), 3 = DAEMON_OUTDATED, 9 = ABORTED_BY_USER, 11 = DISPLAY_LEASE_DENIED, 1 = error/timeout.
 Keys: 1 ice-cream machine (hold = stir, tap = move scoops to tray 2), 2 scoop, Tab plate, 3/4 strawberry/blueberry,
 Space QR sign (finishes parfait), R toggles restock mode (then 3/4/E restock), drag tofu tray -> customer.
 """
-import argparse, os, re, sys, time, tempfile
+import argparse, contextlib, os, random, re, subprocess, sys, tempfile, threading, time
 from PIL import Image
 
 PIPE = r'\\.\pipe\cu_daemon'
 SHOT = os.path.join(tempfile.gettempdir(), 'hsr_kitchen_bot.png')
 SLOTS = [385, 795, 1200, 1605]          # bubble left x for the 4 customer positions
 BUBBLE_BG = (235, 231, 229)
-LOG = []
 
 
 HUMANIZE = True
+AGENT_ID = ''
+DISPLAY = 'primary'
+
+
+def _ps_quote(val):
+    """Quote a PowerShell argument matching run_in_session1.ps1 ConvertTo-Arg."""
+    if re.match(r'^-?[A-Za-z_]\w*$', val) or re.match(r'^-?\d+(\.\d+)?$', val):
+        return val
+    return "'" + val.replace("'", "''") + "'"
 
 
 def humanize(line):
-    """Human-like variation: jitter waits (x0.85-1.35), click/drag coords (+-5px) and drag speed."""
-    import random, re
+    """Human-like variation: jitter waits (x0.90-1.06 + 0-15ms), click/drag/path coords (+-3px), drag -Steps (+0-2, min 6), key_hold -Ms (x1.0-1.15)."""
     if not HUMANIZE:
         return line
     line = re.sub(r'(wait -Ms )(\d+)', lambda m: m.group(1) + str(int(int(m.group(2)) * random.uniform(0.9, 1.06)) + random.randint(0, 15)), line)
@@ -34,42 +41,113 @@ def humanize(line):
     return line
 
 
+def check_daemon():
+    """Verify the resident daemon matches disk files before talking to the pipe."""
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+    runner = os.path.join(repo_root, 'run_in_session1.ps1')
+    if not os.path.exists(runner):
+        return
+    try:
+        res = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', runner, '-Daemon', 'check'],
+            capture_output=True, text=True, timeout=15
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f'WARNING: check_daemon failed: {exc}', flush=True)
+        return
+    combined = ((res.stdout or '') + '\n' + (res.stderr or '')).strip()
+    if res.returncode == 3 or 'DAEMON_OUTDATED' in combined:
+        print(combined or 'ERROR: DAEMON_OUTDATED', flush=True)
+        sys.exit(3)
+
+
 def cu(*lines, timeout=60):
-    """Send a batch to the daemon and return output text."""
-    lines = [humanize(l) for l in lines]
-    for attempt in range(40):
+    """Send a batch to the daemon and return output text with a real read/write timeout."""
+    out_lines = []
+    q_agent = _ps_quote(AGENT_ID) if AGENT_ID else ''
+    q_display = _ps_quote(DISPLAY) if DISPLAY else ''
+    for raw in lines:
+        ln = raw if raw.lstrip().startswith('__') else humanize(raw)
+        if AGENT_ID and not ln.lstrip().startswith('__'):
+            if not re.search(r'(?i)(?:^|\s)-AgentId\b', ln):
+                ln = f'{ln} -AgentId {q_agent}'
+            if DISPLAY and not re.search(r'(?i)(?:^|\s)-Display\b', ln):
+                ln = f'{ln} -Display {q_display}'
+        out_lines.append(ln)
+    payload = ('\n'.join(out_lines) + '\n<<END>>\n').encode('utf-8')
+    result = {'out': None, 'err': None, 'handle': None, 'deadline': time.monotonic() + timeout}
+
+    def _worker():
         try:
-            f = open(PIPE, 'r+b', buffering=0)
-            break
-        except OSError:
-            time.sleep(0.1)
-    else:
-        raise RuntimeError('daemon pipe unavailable')
-    with f:
-        f.write(('\n'.join(lines) + '\n<<END>>\n').encode('utf-8'))
-        buf = b''
-        out = []
-        while True:
-            ch = f.read(65536)
-            if not ch:
-                break
-            buf += ch
-            done = False
-            while b'\n' in buf:
-                ln, buf = buf.split(b'\n', 1)
-                s = ln.decode('utf-8', 'replace').rstrip('\r')
-                if s == '<<END>>':
-                    done = True
+            f = None
+            while time.monotonic() < result['deadline']:
+                try:
+                    f = open(PIPE, 'r+b', buffering=0)
                     break
-                if s.startswith('<<HEARTBEAT'):
-                    continue
-                out.append(s)
-            if done:
-                break
-    txt = '\n'.join(out)
+                except OSError:
+                    time.sleep(0.1)
+            if f is None:
+                result['err'] = RuntimeError('daemon pipe unavailable')
+                return
+            result['handle'] = f
+            with f:
+                f.write(payload)
+                buf = b''
+                out = []
+                while time.monotonic() < result['deadline']:
+                    ch = f.read(65536)
+                    if not ch:
+                        break
+                    buf += ch
+                    done = False
+                    while b'\n' in buf:
+                        ln, buf = buf.split(b'\n', 1)
+                        s = ln.decode('utf-8', 'replace').rstrip('\r')
+                        if s == '<<END>>':
+                            done = True
+                            break
+                        if s.startswith('<<HEARTBEAT'):
+                            result['deadline'] = time.monotonic() + timeout
+                            continue
+                        out.append(s)
+                    if done:
+                        break
+                else:
+                    result['err'] = TimeoutError(f'daemon pipe timed out after {timeout}s')
+                    return
+                result['out'] = out
+        except Exception as exc:
+            result['err'] = exc
+        finally:
+            result['handle'] = None
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    while worker.is_alive():
+        rem = result['deadline'] - time.monotonic()
+        if rem <= 0:
+            break
+        worker.join(timeout=min(rem, 1.0))
+    if worker.is_alive():
+        h = result.get('handle')
+        if h is not None:
+            try:
+                h.close()
+            except OSError:
+                pass
+        raise TimeoutError(f'daemon pipe timed out after {timeout}s')
+    if result['err'] is not None:
+        raise result['err']
+    txt = '\n'.join(result['out'] or [])
     if 'ABORTED_BY_USER' in txt:
         print('ABORTED_BY_USER', flush=True)
         sys.exit(9)
+    if 'DAEMON_OUTDATED' in txt:
+        print(txt.strip(), flush=True)
+        sys.exit(3)
+    if re.search(r'(?m)^ERROR:.*DISPLAY_LEASE_DENIED', txt):
+        print(txt.strip(), flush=True)
+        sys.exit(11)
     return txt
 
 
@@ -192,7 +270,6 @@ def classify_cell(im, x0, y0, y1):
 
 def special_dish(im, x0):
     """Greedy-customer plated dish: count toppings on the plate -> {'t': tofu, 'i': scoops, 'f': taiyaki}."""
-    import math
     box = (x0 + 55, 220, x0 + 205, 480)
     yel = area(im, *box, lambda p: is_warm(p) and p[1] > 158, 2)
     pink = area(im, *box, is_pink, 2)
@@ -331,32 +408,51 @@ def main():
     ap.add_argument('--max-sec', type=int, default=200)
     ap.add_argument('--debug', action='store_true')
     ap.add_argument('--no-humanize', action='store_true', help='disable timing/coordinate jitter')
-    ap.add_argument('--restock', action='store_true', help='(default on) manual restock via R mode')
-    ap.add_argument('--no-restock', action='store_true', help='never press R (auto-restock upgrade owned)')
+    rg = ap.add_mutually_exclusive_group()
+    rg.add_argument('--restock', dest='restock', action='store_true', help='enable manual restock via R mode (default)')
+    rg.add_argument('--no-restock', dest='restock', action='store_false', help='never press R (auto-restock upgrade owned)')
+    ap.set_defaults(restock=True)
     ap.add_argument('--builds', type=int, default=2, help='max parfaits built from the tray per loop')
     ap.add_argument('--drag-steps', type=int, default=6)
     ap.add_argument('--trash-after', type=float, default=15, help='s before an unwanted parked special is trashed')
     ap.add_argument('--counter-cap', type=int, default=4, help='max plates parked on the prep counter')
     ap.add_argument('--stock', type=int, default=2, help='parfaits to keep pre-built on the prep counter')
     ap.add_argument('--log', default=os.path.join(tempfile.gettempdir(), 'hsr_kitchen_bot.log'))
+    ap.add_argument('--agent-id', default='', help='agent identifier for Display Lease passthrough & renewal')
+    ap.add_argument('--display', default='primary', help='target display for Display Lease passthrough & renewal')
+    ap.add_argument('--lease-ttl', type=int, default=90, help='Display Lease TTL in seconds when renewing via __lease')
     a = ap.parse_args()
-    global HUMANIZE
+    global HUMANIZE, AGENT_ID, DISPLAY
     HUMANIZE = not a.no_humanize
-    a.restock = not a.no_restock      # auto-disables itself when R has no effect
-    restock_fail = 0
+    AGENT_ID = a.agent_id
+    DISPLAY = a.display
+    check_daemon()
     t0 = time.time()
+    parfait_keys = ['tab', '2'] + ['3'] * a.berry + ['4'] * a.berry + ['space']
+    with (open(a.log, 'w', encoding='utf-8') if a.log else contextlib.nullcontext()) as logf:
+        return _run_loop(a, t0, parfait_keys, logf)
+
+
+def _run_loop(a, t0, parfait_keys, logf):
     served = 0
     idle_loops = 0
     last_unknown = 0
-    parfait_keys = ['tab', '2'] + ['3'] * a.berry + ['4'] * a.berry + ['space']
     loops = 0
     seen_fish = False
     mem, pending, attempts, seen_at = {}, [], {}, {}
     station_tries = 0
     last_hot = 0.0
-    logf = open(a.log, 'w', encoding='utf-8') if a.log else None
+    restock_fail = 0
+    last_lease_renew = time.monotonic()
     while time.time() - t0 < a.max_sec:
         loops += 1
+        if AGENT_ID and time.monotonic() - last_lease_renew >= 20:
+            renew_out = cu(f"__lease -Agent {_ps_quote(AGENT_ID)} -Display {_ps_quote(DISPLAY)} -TtlSec {a.lease_ttl}")
+            if 'DISPLAY_LEASE_CONFLICT' in renew_out:
+                print(renew_out.strip(), flush=True)
+                return 11
+            if re.search(r'(?m)^leased\s+display=', renew_out) and 'ERROR:' not in renew_out:
+                last_lease_renew = time.monotonic()
         im = grab()
         st = analyze(im)
         if a.debug and loops < 4:
@@ -367,6 +463,7 @@ def main():
             idle_loops += 1
             if idle_loops % 3 == 0:
                 o = cu("ocr -Rect '500,60,920,240'")
+                # '挑戦失敗' / '挑戦天敗' are common zh-TW OCR misreads of '挑戰失敗'
                 if any(w in o for w in ('挑戰成功', '挑戰失敗', '挑戦失敗', '挑戦天敗', '結束營業', '目前持有')):
                     time.sleep(3)
                     print(f'SHIFT_END served={served} t={int(time.time()-t0)}s', flush=True)
@@ -465,7 +562,7 @@ def main():
             continue
         # re-label parked specials from memory: bucket x -> signature we built
         known = {}
-        for x, k in st['counter']:
+        for idx, (x, k) in enumerate(st['counter']):
             if k == 'p':
                 continue
             b_ = min(mem, key=lambda m: abs(m - x)) if mem else None
@@ -475,7 +572,7 @@ def main():
                 k2 = pending.pop(0); known[x] = k2
             else:
                 k2 = k
-            st['counter'][st['counter'].index((x, k))] = (x, k2)
+            st['counter'][idx] = (x, k2)
         mem.clear(); mem.update(known)
         now = time.time()
         for x_, k_ in st['counter']:
@@ -565,7 +662,7 @@ def main():
                     acts += (keyseq(['tab'], 170) + ['wait -Ms 280'] + keyseq(parfait_keys[1:], 170)) + ['wait -Ms 120'] + drag(990, 900, c); built += 1
             sps = ([c['special']] if c['special'] else []) + \
                 [{'t': 3, 'i': 0, 'f': 0, 'seq': 'ttt'}] * c['tplate'] + [{'t': 0, 'i': 3, 'f': 0, 'seq': 'iii'}] * c['iplate'] + [{'t': 2, 'i': 0, 'f': 1, 'seq': 'tft'}] * c['tft'] + [{'t': 0, 'i': 0, 'f': 3, 'seq': 'fff'}] * c['fpl']
-            sp = sps[0] if sps else None
+            sp = None
             for sp in sps:
                 match = [e for e in spec_ctr if e[1] == sp_sig(sp)]
                 if match:
