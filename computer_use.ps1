@@ -227,13 +227,8 @@ function Restore-CursorIfRequested {
   $dT = [int[]]@($displays | ForEach-Object { $_.Bounds.Top })
   $dR = [int[]]@($displays | ForEach-Object { $_.Bounds.Right })
   $dB = [int[]]@($displays | ForEach-Object { $_.Bounds.Bottom })
-  if ($RestoreCursor -and [CU.UserPreempt]::HasPhysicalMouse) {
-    $px = [CU.UserPreempt]::LastPhysicalMouseX
-    $py = [CU.UserPreempt]::LastPhysicalMouseY
-    if ([CU.DaemonScheduler]::IsDifferentDisplay($cur.X, $cur.Y, $px, $py, $dL, $dT, $dR, $dB)) {
-      [CU.Native]::RestoreCursorSilent($px, $py)
-    }
-  }
+  # Restore focus to user window FIRST so an AI-controlled 3D game unfocuses and releases ClipCursor/camera lock
+  # before silently restoring the user's cursor position.
   $prevFg = $script:InitialForegroundHwnd
   if (($RestoreFocus -or $RestoreCursor) -and $prevFg -ne [IntPtr]::Zero) {
     if ([CU.Native]::IsWindow($prevFg) -and [CU.Native]::IsWindowVisible($prevFg) -and -not [CU.Native]::IsIconic($prevFg) -and [CU.Native]::GetForegroundWindow() -ne $prevFg) {
@@ -245,6 +240,13 @@ function Restore-CursorIfRequested {
           [CU.Native]::ForceForeground($prevFg, $false) | Out-Null
         }
       }
+    }
+  }
+  if ($RestoreCursor -and [CU.UserPreempt]::HasPhysicalMouse) {
+    $px = [CU.UserPreempt]::LastPhysicalMouseX
+    $py = [CU.UserPreempt]::LastPhysicalMouseY
+    if ([CU.DaemonScheduler]::IsDifferentDisplay($cur.X, $cur.Y, $px, $py, $dL, $dT, $dR, $dB)) {
+      [CU.Native]::RestoreCursorSilent($px, $py)
     }
   }
 }

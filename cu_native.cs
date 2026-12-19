@@ -261,6 +261,14 @@ public static class UserPreempt {
     return _ignoreExternalInjected && (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0;
   }
 
+  // Syncs the mouse baseline when moving the cursor via SetCursorPos (which bypasses WH_MOUSE_LL)
+  // so a subsequent 0px refresh or sub-threshold jitter does not falsely compute a huge delta.
+  public static void NotifySyntheticCursorPosition(int x, int y) {
+    Interlocked.Exchange(ref _hasLastMouse, 1);
+    Interlocked.Exchange(ref _lastMouseX, x);
+    Interlocked.Exchange(ref _lastMouseY, y);
+  }
+
   public static bool HandleMouseEvent(uint msg, int x, int y, uint flags, IntPtr extraInfo, long nowMs) {
     int prevHas = Interlocked.Exchange(ref _hasLastMouse, 1);
     int prevX = Interlocked.Exchange(ref _lastMouseX, x);
@@ -973,11 +981,12 @@ public static class DaemonScheduler {
         return;
       }
       try {
-        if (agentFg != IntPtr.Zero && Native.IsWindow(agentFg) && Native.IsWindowVisible(agentFg) && !Native.IsIconic(agentFg)) {
-          Native.ForceForegroundRaw(agentFg, false);
-        }
+        // Move cursor into position BEFORE focusing the AI window so 3D games never see a cross-monitor cursor jump while focused.
         if (agentHasPos) {
           Native.RestoreCursorRaw(agentX, agentY);
+        }
+        if (agentFg != IntPtr.Zero && Native.IsWindow(agentFg) && Native.IsWindowVisible(agentFg) && !Native.IsIconic(agentFg)) {
+          Native.ForceForegroundRaw(agentFg, false);
         }
       } catch { }
     }
@@ -1037,18 +1046,8 @@ public static class DaemonScheduler {
       IntPtr curFg = Native.GetForegroundWindow();
       bool restoredCursor = false;
       bool restoredFocus = false;
-      if (_restoreCursorEnabled && hasPhys && gotCur) {
-        if (IsDifferentDisplay(cur.X, cur.Y, px, py, dL, dT, dR, dB)) {
-          if (!UserPreempt.IsPreempted() || UserPreempt.IsAborted || Interlocked.Read(ref _contextEpisodeGen) != expectedGen) return false;
-          Native.RestoreCursorRaw(px, py);
-          lock (_ctxLock) {
-            if (_hasPreBatchContext && Interlocked.Read(ref _contextEpisodeGen) == expectedGen) {
-              _physSeqAfterRestore = UserPreempt.PhysicalMouseSeq;
-            }
-          }
-          restoredCursor = true;
-        }
-      }
+      // Restore focus to user window FIRST so an AI-controlled 3D game unfocuses and releases ClipCursor/camera lock
+      // before moving the cursor across monitors.
       if (_restoreFocusEnabled && prevFg != IntPtr.Zero) {
         if (curFg != prevFg && Native.IsWindow(prevFg) && Native.IsWindowVisible(prevFg) && !Native.IsIconic(prevFg)) {
           Native.RECT fr;
@@ -1067,6 +1066,19 @@ public static class DaemonScheduler {
               Native.ForceForegroundRaw(prevFg, false);
               restoredFocus = true;
             }
+          }
+        }
+      }
+      if (_restoreCursorEnabled && hasPhys && gotCur) {
+        if (IsDifferentDisplay(cur.X, cur.Y, px, py, dL, dT, dR, dB)) {
+          if (UserPreempt.IsPreempted() && !UserPreempt.IsAborted && Interlocked.Read(ref _contextEpisodeGen) == expectedGen) {
+            Native.RestoreCursorRaw(px, py);
+            lock (_ctxLock) {
+              if (_hasPreBatchContext && Interlocked.Read(ref _contextEpisodeGen) == expectedGen) {
+                _physSeqAfterRestore = UserPreempt.PhysicalMouseSeq;
+              }
+            }
+            restoredCursor = true;
           }
         }
       }
@@ -1112,10 +1124,8 @@ public static class DaemonScheduler {
       bool gotCur = Native.GetCursorPos(out cur);
       IntPtr curFg = Native.GetForegroundWindow();
       bool restored = false;
-      if (wantCursor && gotCur && IsDifferentDisplay(cur.X, cur.Y, px, py, dL, dT, dR, dB)) {
-        Native.RestoreCursorSilent(px, py);
-        restored = true;
-      }
+      // Restore focus to user window FIRST so an AI-controlled 3D game unfocuses and releases ClipCursor/camera lock
+      // before silently restoring the user's cursor position.
       if (wantFocus && curFg != prevFg && Native.IsWindow(prevFg) && Native.IsWindowVisible(prevFg) && !Native.IsIconic(prevFg)) {
         Native.RECT fr;
         if (Native.GetWindowRect(prevFg, out fr)) {
@@ -1133,6 +1143,10 @@ public static class DaemonScheduler {
             restored = true;
           }
         }
+      }
+      if (wantCursor && gotCur && IsDifferentDisplay(cur.X, cur.Y, px, py, dL, dT, dR, dB)) {
+        Native.RestoreCursorSilent(px, py);
+        restored = true;
       }
       return restored;
     } catch { return false; }
@@ -1584,10 +1598,15 @@ public static class Native {
   // Moves cursor synthetically without waiting on UserPreempt (used for immediate preempt/resume restoration).
   public static void RestoreCursorRaw(int x, int y) {
     if (UserPreempt.IsAborted) return;
-    var i = new INPUT { type = INPUT_MOUSE };
-    i.u.mi.dx = (int)Math.Round((x - VX) * 65535.0 / (VW - 1)); i.u.mi.dy = (int)Math.Round((y - VY) * 65535.0 / (VH - 1));
-    i.u.mi.dwFlags = 0x0001 | 0x8000 | 0x4000;
-    Send(i);
+    // Use SetCursorPos so 3D games reading Raw Input (WM_INPUT) do not receive synthetic mouse-move packets.
+    // Sync UserPreempt's baseline first because SetCursorPos bypasses WH_MOUSE_LL.
+    UserPreempt.NotifySyntheticCursorPosition(x, y);
+    if (!SetCursorPos(x, y)) {
+      var i = new INPUT { type = INPUT_MOUSE };
+      i.u.mi.dx = (int)Math.Round((x - VX) * 65535.0 / (VW - 1)); i.u.mi.dy = (int)Math.Round((y - VY) * 65535.0 / (VH - 1));
+      i.u.mi.dwFlags = 0x0001 | 0x8000 | 0x4000;
+      Send(i);
+    }
   }
 
   // Silently returns cursor to user's previous monitor position after automation finishes (skips if user is active or aborted).
