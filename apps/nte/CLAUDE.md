@@ -66,4 +66,4 @@
 3. **領獎**：`F1` 每日卡片與禮盒、`F2` 通行證。若要經卡片「前往」領一咖舍收益，排在領其他卡之前（見上）。
 
 ## 收尾
-- 關閉遊戲：`activate -Text NTE` → `alt+f4`（無確認框；視窗立即消失，`HTGame` 程序約 10–30 s 後才結束）。啟動器 `NTEGlobalGame` 無可見視窗、會留在背景，要關可 `Stop-Process -Name NTEGlobalGame`。啟動器是提權程序：從未提權的 shell 執行 `Stop-Process` 會靜默失敗，需改經 daemon：`run_in_session1.ps1 -Batch "exec -Text 'powershell -NoProfile -Command Stop-Process -Name NTEGlobalGame -Force'"`。
+- 關閉遊戲：`activate -Text NTE` → `alt+f4`（無確認框；視窗立即消失，`HTGame` 程序約 10–60 s 後才結束）。啟動器 `NTEGlobalGame` 無可見視窗、會留在背景，要關可 `Stop-Process -Name NTEGlobalGame`。啟動器是提權程序：從未提權的 shell 執行 `Stop-Process` 會靜默失敗，需改經 daemon：`run_in_session1.ps1 -Batch "exec -Text 'powershell -NoProfile -Command Stop-Process -Name NTEGlobalGame -Force'"`。

@@ -142,6 +142,7 @@ foreach ($i in $Instances) {
   $srv = if ($SS_Lang[$i] -eq 'ja') { 'JP' } else { 'TW' }
   $extras = Get-Extras $srv
   SS-Log "[$tag] dates: pinned x3 + extras [$($extras -join ', ')]"
+  $lastHead = $null
   $count = Open-DatePage $i
   if ($count -lt 0) { SS-Log "[$tag] FAIL: date page not reached"; $results[$i] = 'FAILED (date page)'; continue }
   SS-Log "[$tag] count $count/5"
@@ -160,13 +161,21 @@ foreach ($i in $Instances) {
     Start-Sleep -Milliseconds 900
     $o = SS-Ocr $i
     $head = ($o | Where-Object { $_.Y -lt 160 -and $_.X -gt 850 -and $_.X -lt 1200 } | Select-Object -First 1).Norm
+    # right after a date the first tap on the grid is often ignored -> the panel still shows the character just dated
+    for ($retry = 0; $t.Kind -eq 'pinned' -and $head -and $head -eq $lastHead -and $retry -lt 3; $retry++) {
+      Start-Sleep -Milliseconds 1200
+      SS-Tap $i $Slots[$t.Slot][0] $Slots[$t.Slot][1]; Start-Sleep -Milliseconds 900
+      $o = SS-Ocr $i
+      $head = ($o | Where-Object { $_.Y -lt 160 -and $_.X -gt 850 -and $_.X -lt 1200 } | Select-Object -First 1).Norm
+    }
     # header OCR may mix simplified/traditional glyphs (希婭 -> 希娅): only skip when no character matches at all
-    $shared = if ($head) { @($t.Name.ToCharArray() | Where-Object { $head.Contains([string]$_) }).Count } else { 1 }
+    $shared = if ($head -and $t.Kind -eq 'extra') { @($t.Name.ToCharArray() | Where-Object { $head.Contains([string]$_) }).Count } else { 1 }
     if ($t.Kind -eq 'extra' -and $shared -eq 0) { SS-Log "[$tag] selected '$head' is not '$($t.Name)' -> skip"; continue }
     $btn = $o | Where-Object { $_.Y -gt 770 -and $_.X -gt 950 -and $_.X -lt 1250 } | Select-Object -First 1
     if ($btn -and $btn.Norm -match '済|已邀約') { SS-Log "[$tag] $label ($head): already dated today"; continue }
     SS-Log "[$tag] date $($count + 1)/5: $label ($head)"
     $r = Do-Date $i $count
+    $lastHead = $head
     if ($r.Count -ge 0) { $count = [math]::Max($count, $r.Count) }
     SS-Log "[$tag]   -> ok=$($r.Ok) Lv=$($r.Lv) count=$count/5"
     if ($t.Kind -eq 'extra' -and $r.Lv -ge 30) { $reminders += "REMINDER_LV30: [$tag] $($t.Name) Lv$($r.Lv) -> update local\preference.md" }

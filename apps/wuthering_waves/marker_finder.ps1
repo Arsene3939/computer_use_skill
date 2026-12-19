@@ -152,7 +152,7 @@ function Read-MarkerDistance([string]$png, [int]$ix, [int]$iy) {
         try {
           $lines = [CU.OneOcr]::Recognize($crop)
           $txt = (($lines | ForEach-Object { $_.Text }) -join ' ') -replace '\s', ''
-          if ($txt -match '(\d{1,3}(?:\.\d)?)米') {
+          if ($txt -match '(\d{1,3}(?:\.\d)?)(?:米|m)') {
             return [double]$Matches[1]
           }
           # OneOCR ran cleanly on the raw crop without throwing -> skip legacy binarized Windows.Media.Ocr
@@ -196,7 +196,7 @@ function Read-MarkerDistance([string]$png, [int]$ix, [int]$iy) {
     $res = Wait-WWWinRT ($script:WWOcr.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
     $sb.Dispose(); $ms.Dispose()
     $txt = (($res.Lines | ForEach-Object { $_.Text }) -join ' ') -replace '\s', ''
-    if ($txt -match '(\d{1,3}(?:\.\d)?)米') {
+    if ($txt -match '(\d{1,3}(?:\.\d)?)(?:米|m)') {
       $v = [double]$Matches[1]
       if ($null -eq $best -or $v -gt $best) { $best = $v }
     }

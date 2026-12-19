@@ -23,7 +23,11 @@
   # 目標螢幕：primary（預設）或 1 / secondary 等（與 computer_use.ps1 -Display 相同）
   [string]$Display = 'primary',
   # 同螢幕多遊戲排隊用 AgentId（自動申請並續約 Display Lease，避免與其他遊戲腳本互搶前景）
-  [string]$AgentId = ''
+  [string]$AgentId = '',
+  # 遊戲文字語言：auto（開頭 OCR 偵測假名）／zh（繁中）／ja（日文）；影響所有 OCR 判斷字串
+  [ValidateSet('auto', 'zh', 'ja')][string]$UiLang = 'auto',
+  # 遊戲鏡頭靈敏度相對腳本基準（一圈約 4600 move_rel 單位）的倍率；帳號設定較靈敏時 > 1（所有 move_rel 會除以此值）
+  [double]$CamSens = 1.0
 )
 
 # 模擬領域多輪自動刷：開戰 → 戰鬥 → 依畫面寶箱標記（N米）自動找回音之鑰 → 領獎 → 再次挑戰。
@@ -67,6 +71,22 @@ function Invoke-CU([string[]]$Batch) {
   Invoke-LeaseRenew
   try {
     $Batch = Add-CUAutoActivate $Batch '鳴潮'
+    # 遊戲內滑鼠靈敏度與腳本基準不同時，依 -CamSens 等比例縮放所有 move_rel（轉向／俯仰）
+    if ($CamSens -ne 1.0) {
+      $Batch = @(foreach ($c in $Batch) {
+        if ($c -match '^move_rel -X 2 -Y 0$') { $c; continue }
+        if ($c -match '^move_rel -X (-?\d+) -Y (-?\d+)(.*)$') {
+          "move_rel -X $([int][math]::Round([int]$Matches[1] / $CamSens)) -Y $([int][math]::Round([int]$Matches[2] / $CamSens))$($Matches[3])"
+        } else { $c }
+      })
+    }
+    # 游標若停在螢幕邊緣（其他遊戲／agent 輪流搶前景後常見），遊戲尚未重新擷取滑鼠，第一個 move_rel 會被邊緣截斷
+    # → 俯仰歸位／轉向失準。先送極小的 move_rel 喚醒擷取（遊戲會把游標拉回中央），再做真正的移動。
+    # 注意：不可用絕對 move 回中心——此時絕對移動也會被當成鏡頭輸入。
+    $firstRel = [array]::FindIndex([string[]]$Batch, [Predicate[string]]{ param($x) $x -like 'move_rel*' })
+    if ($firstRel -ge 0) {
+      $Batch = @($Batch[0..($firstRel)] | Select-Object -First $firstRel) + @("move_rel -X 2 -Y 0", "wait -Ms 150") + @($Batch[$firstRel..($Batch.Count - 1)])
+    }
     $res = (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $Display $AgentId)
     if ($script:LeaseHeld -and $res -like '*DISPLAY_LEASE_DENIED*') {
       $script:LeaseHeld = $false
@@ -140,6 +160,20 @@ function RectStr([int]$x, [int]$y, [int]$w, [int]$h) { return "$($script:Scr.L +
 
 . (Join-Path $PSScriptRoot 'marker_finder.ps1')   # 標記圖示（白色圓環）像素偵測
 
+# ---------- 介面語言字串（OCR 判斷用；regex 套在去空白後的 OCR 文字）----------
+$script:UiText = @{
+  zh = @{ Remain = '剩餘'; RemainRe = '剩\s*餘'; StartBtn = '開啟挑戰'; DialogBtnRe = '雙倍|單倍'; RewardRe = '領取獎勵'
+          ClaimPre = @(); SkipLineRe = '次數'; EndedRe = '領取'; CombatRe = '敵人|放棄|限時|擊敗'; StartedRe = '擊\s*敗\s*敵\s*人|點\s*擊\s*放\s*棄' }
+  ja = @{ Remain = '残り'; RemainRe = '(?<!回数)残\s*り'; ClaimPre = @("wait_for -Condition ocr_gone -Text '受け取る' -Timeout 8"); StartBtn = '挑戦開始'; DialogBtnRe = '倍受取|倍受け取|2倍|２倍|通常受取'; RewardRe = '報酬受取|報酬を受け取|報酬の受取'
+          SkipLineRe = '回数'; EndedRe = '受取|受け取'; CombatRe = '敵|撃破|倒す|放棄|制限|諦め'; StartedRe = '敵を|撃破|倒す|放棄|諦め' }
+}
+function Resolve-UiLang {
+  if ($UiLang -ne 'auto') { return $UiLang }
+  $o = Invoke-CU @("ocr")
+  if ($o -match '[ぁ-ゖァ-ヺ]') { return 'ja' }
+  return 'zh'
+}
+
 function ConvertFrom-OcrOutput([string]$out) {
   $lines = @()
   foreach ($ln in ($out -split "`n")) {
@@ -173,10 +207,10 @@ function Read-RewardState($scr) {
   foreach ($l in $lines) {
     $relX = $l.X - $scr.L; $relY = $l.Y - $scr.T
     # 領獎窗：雙倍／單倍領取按鈕，或窗標題「領取獎勵」位在畫面中上
-    if ($l.Text -match '雙倍|單倍') { $state.Dialog = $true }
-    if ($l.Text -match '領取獎勵' -and $relX -ge 400 -and $relX -le 1100 -and $relY -ge 280 -and $relY -le 480) { $state.Dialog = $true }
+    if ($l.Text -match $script:T.DialogBtnRe) { $state.Dialog = $true }
+    if ($l.Text -match $script:T.RewardRe -and $relX -ge 400 -and $relX -le 1100 -and $relY -ge 280 -and $relY -le 480) { $state.Dialog = $true }
     # 互動提示「F 領取獎勵」：排除左上任務追蹤欄（x < 430）
-    elseif ($l.Text -match '領取獎勵' -and $relX -gt 600) { $state.Prompt = $true }
+    elseif ($l.Text -match $script:T.RewardRe -and $relX -gt 600) { $state.Prompt = $true }
   }
   if ($state.Dialog -or -not $ic) { return $state }
 
@@ -370,10 +404,10 @@ function Invoke-Retry {
   $rx = $script:Scr.L + 1200; $ry = $script:Scr.T + 922
   Write-Host "  Clicking Retry ($rx, $ry)..."
   if ($NoStartDevice) {
-    $out = Invoke-CU @("activate -Text '鳴潮'", "click -X $rx -Y $ry", "wait_for -Condition ocr_gone -Text '剩餘' -Timeout 25", "wait -Ms 3000")
+    $out = Invoke-CU @("activate -Text '鳴潮'", "click -X $rx -Y $ry", "wait_for -Condition ocr_gone -Text '$($script:T.Remain)' -Timeout 25", "wait -Ms 3000")
     if ($out -notmatch 'OK:') { Exit-Script 4 'RETRY_FAILED' }
   } else {
-    $out = Invoke-CU @("activate -Text '鳴潮'", "click -X $rx -Y $ry", "wait_for -Condition ocr -Text '開啟挑戰' -Timeout 30", "wait -Ms 500")
+    $out = Invoke-CU @("activate -Text '鳴潮'", "click -X $rx -Y $ry", "wait_for -Condition ocr -Text '$($script:T.StartBtn)' -Timeout 30", "wait -Ms 500")
     if ($out -notmatch 'OK:') { Exit-Script 4 'RETRY_FAILED' }
   }
 }
@@ -392,6 +426,9 @@ try {
   Write-Host $_.Exception.Message; Exit-Script 11 'DISPLAY_LEASE_WAIT_TIMEOUT'
 }
 try {
+$script:Lang = Resolve-UiLang
+$script:T = $script:UiText[$script:Lang]
+Write-Host "  UI language: $($script:Lang)"
 if ($StartWithRetry) { Invoke-Retry }
 
 function Start-Challenge {
@@ -406,7 +443,7 @@ function Start-Challenge {
     "wait -Ms 1200",
     "ocr -Rect '$startRect'"
   )
-  if ($out -match '擊\s*敗\s*敵\s*人|點\s*擊\s*放\s*棄') { return $true }
+  if ($out -match $script:T.StartedRe) { return $true }
   foreach ($n in @(@("w", 500), @("s", 900), @("d", 500), @("a", 1000), @("w", 500))) {
     $k = $n[0]; $ms = $n[1]
     $out = Invoke-CU @(
@@ -417,7 +454,7 @@ function Start-Challenge {
       "wait -Ms 1200",
       "ocr -Rect '$startRect'"
     )
-    if ($out -match '擊\s*敗\s*敵\s*人|點\s*擊\s*放\s*棄') { return $true }
+    if ($out -match $script:T.StartedRe) { return $true }
   }
   return $false
 }
@@ -513,19 +550,21 @@ function Invoke-Combat {
 function Get-CombatState([string]$out) {
   $txt = (($out -split "`n" | Where-Object { $_ -match '^\s*"' }) -join ' ') -replace '\s', ''
   # 技能特效（色差、模糊）殘留時 OCR 常只讀到「領取」：任務欄戰鬥中不會出現這兩字，視為結束
-  if ($txt -match '領取') { return [pscustomobject]@{ State = 'ended'; Text = $txt } }
+  if ($txt -match $script:T.EndedRe) { return [pscustomobject]@{ State = 'ended'; Text = $txt } }
   if ($txt -match '(\d+)/(\d+)') {
     $n = [int]$Matches[1]; $m = [int]$Matches[2]
     if ($m -gt 0 -and $m -le 20 -and $n -eq $m) { return [pscustomobject]@{ State = 'cleared'; Text = $txt } }
     return [pscustomobject]@{ State = 'combat'; Text = $txt }
   }
-  if ($txt -match '敵人|放棄|限時|擊敗') { return [pscustomobject]@{ State = 'combat'; Text = $txt } }
+  if ($txt -match $script:T.CombatRe) { return [pscustomobject]@{ State = 'combat'; Text = $txt } }
   return [pscustomobject]@{ State = 'unknown'; Text = $txt }
 }
 
 # 結算頁「剩餘 N」：體力不足時 N 是紅色小字，OCR 常把「1」讀成 I／l／|（實測「剩餘1」→「剩餘 II」）
 function Get-Remaining([string]$out) {
-  if ($out -match '剩\s*餘\s*([0-9Il|丨\s]+)') {
+  # 領獎窗／結算頁的「本日報酬2倍回数残り：N/3」橫幅也含「残り」→ 先去掉這類行
+  $out = (($out -split "`n") | Where-Object { $_ -notmatch $script:T.SkipLineRe }) -join "`n"
+  if ($out -match ($script:T.RemainRe + '\s*[:：]?\s*([0-9Il|丨\s]+)')) {
     $d = ($Matches[1] -replace '\s', '') -replace '[Il|丨]+', '1'
     if ($d -match '^\d+$') { return [int]$d }
   }
@@ -599,12 +638,12 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
   # 雙倍領取 (1260, 665)，不夠或 -SingleClaim 時單倍 (640, 665)；等「剩餘」出現即讀（取代固定等 4.5 秒）
   Set-Phase 'claim'
   $remRect = RectStr 1050 950 350 80
-  $claimWait = @("wait_for -Condition ocr -Text '剩餘' -Timeout 8", "wait -Ms 300", "ocr -Rect '$remRect'")
+  $claimWait = @($script:T.ClaimPre) + @("wait_for -Condition ocr -Text '$($script:T.Remain)' -Timeout 8", "wait -Ms 300", "ocr -Rect '$remRect'")
   $claimOut = ''
   $useSingle = $SingleClaim -or ($lastRem -ge 0 -and $lastRem -lt ($MinWaveplates * 2))
   if (-not $useSingle) { $claimOut = Invoke-CU (@("click -X $($script:Scr.L + 1260) -Y $($script:Scr.T + 665)") + $claimWait) }
   # 「剩餘」字樣出現 = 已到結算頁（已領到）；數字另外讀，讀不到不代表沒領到，不能再點單倍
-  if ($claimOut -notmatch '剩\s*餘') {
+  if ($claimOut -notmatch $script:T.RemainRe) {
     $claimOut = Invoke-CU (@("click -X $($script:Scr.L + 640) -Y $($script:Scr.T + 665)") + $claimWait)
   }
 
@@ -613,7 +652,7 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
     # 讀不到剩餘體力 = 無法確認是否領到／是否在結算頁 → 等一下再讀一次，仍不行就停，不盲目按再次挑戰
     $again = Invoke-CU @("wait -Ms 1000", "ocr -Rect '$remRect'")
     $rem = Get-Remaining $again
-    if ($rem -lt 0 -and ($claimOut + $again) -match '剩\s*餘' -and (Test-RedRemaining)) {
+    if ($rem -lt 0 -and ($claimOut + $again) -match $script:T.RemainRe -and (Test-RedRemaining)) {
       # 結算頁已出現、數字是紅色（= 不足以再打一輪；實測紅色「0」OCR 完全讀不到）→ 視為 0
       Write-Host "  Remaining digit unreadable but red (insufficient) -> treat as 0"
       $rem = 0
