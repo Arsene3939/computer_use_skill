@@ -22,7 +22,8 @@
 # 異象界域多輪自動刷：戰鬥 → 依畫面寶箱標記（粉紅角菱形＋Nm）自動找寶箱 → 領紀念品 → 再次挑戰。
 # 結束時最後一行印出「RESULT: <狀態>」，exit code：0 完成 / 2 找不到寶箱 / 3 遊戲未執行 /
 # 4 再次挑戰失敗 / 5 超過整體時間上限 / 6 已被傳出副本（通關時限已過）/ 7 領獎後讀不到剩餘體力 /
-# 8 戰鬥打滿上限仍沒看到結束證據。失敗時會截圖。
+# 8 戰鬥打滿上限仍沒看到結束證據 / 9 使用者緊急中止 (ABORTED_BY_USER) /
+# 10 daemon 過期 (DAEMON_OUTDATED) / 11 Display Lease 遺失或等候逾時 (DISPLAY_LEASE_LOST / DISPLAY_LEASE_WAIT_TIMEOUT)。失敗時會截圖（0/3/9/10/11 除外）。
 $ErrorActionPreference = 'Stop'
 $runner = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'run_in_session1.ps1'
 $rng = [System.Random]::new()
@@ -50,8 +51,8 @@ function Invoke-LeaseRenew {
     Renew-CUScriptSession $runner $AgentId $Display $script:LeaseCfg.TtlSec $script:LeaseCfg.RenewIntervalSec
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
-    if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 3 'DAEMON_OUTDATED' }
-    if ($_.Exception.Message -like '*DISPLAY_LEASE_CONFLICT*') { $script:LeaseHeld = $false; Exit-Script 5 'DISPLAY_LEASE_LOST' }
+    if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 10 'DAEMON_OUTDATED' }
+    if ($_.Exception.Message -like '*DISPLAY_LEASE_CONFLICT*') { $script:LeaseHeld = $false; Exit-Script 11 'DISPLAY_LEASE_LOST' }
   }
 }
 
@@ -63,12 +64,12 @@ function Invoke-CU([string[]]$Batch) {
     $res = (Invoke-CUBatch $runner $Batch $script:RepoRoot 2 $Display $AgentId)
     if ($script:LeaseHeld -and $res -like '*DISPLAY_LEASE_DENIED*') {
       $script:LeaseHeld = $false
-      Exit-Script 5 'DISPLAY_LEASE_LOST'
+      Exit-Script 11 'DISPLAY_LEASE_LOST'
     }
     return $res
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
-    if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 3 'DAEMON_OUTDATED' }
+    if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 10 'DAEMON_OUTDATED' }
     return "ERROR: $($_.Exception.Message)"
   }
 }
@@ -77,7 +78,7 @@ function Invoke-CU([string[]]$Batch) {
 function Exit-Script([int]$code, [string]$status) {
   $st = if ($code -eq 0) { 'done' } elseif ($code -eq 9) { 'aborted' } else { 'error' }
   Write-Heartbeat 'exit' $st "code=$code $status"
-  if ($code -ne 0 -and $code -ne 9 -and $code -ne 3 -and $script:LeaseHeld) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
+  if ($code -notin @(0, 3, 9, 10, 11) -and $script:LeaseHeld) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
   if ($script:LeaseHeld) {
     $script:LeaseHeld = $false
     Exit-CUScriptSession $runner $AgentId $Display
@@ -378,8 +379,8 @@ try {
   $script:LeaseHeld = $true
 } catch {
   if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
-  if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 3 $_.Exception.Message }
-  Exit-Script 5 $_.Exception.Message
+  if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Write-Host $_.Exception.Message; Exit-Script 10 'DAEMON_OUTDATED' }
+  Write-Host $_.Exception.Message; Exit-Script 11 'DISPLAY_LEASE_WAIT_TIMEOUT'
 }
 try {
 if ($StartWithRetry) { Invoke-Retry }
