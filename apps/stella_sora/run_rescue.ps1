@@ -6,18 +6,34 @@
 
 # ステラソラ / 星塔旅人：連合大捕物帖「救援参加 / 協助討伐」自動耗完所有票券（直到 0/12）。
 # 前提：雙開模擬器（主控「雷電模擬器」右上、從屬「台」左下）已開啟同步器，且兩服都在救援参加／協助討伐畫面（或已在出戰／戰鬥中）。
-# 結束時最後一行印出「RESULT: <狀態>」，exit code：0 完成 / 2 找不到模擬器視窗 / 3 超過時間上限 / 4 無法進入討伐。
+# 結束時最後一行印出「RESULT: <狀態>」，exit code：0 完成 / 2 找不到模擬器視窗 / 3 超過時間上限 / 4 無法進入討伐 / 9 使用者緊急中止 (ABORTED_BY_USER) / 10 daemon 過期 (DAEMON_OUTDATED)。
 $ErrorActionPreference = 'Stop'
 $runner = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'run_in_session1.ps1'
 $script:StartTime = Get-Date
 
 function Invoke-CU([string[]]$Batch) {
-  try { $out = & $runner -Batch @Batch 2>&1 } catch { $out = "ERROR: $_" }
-  return ($out -join "`n")
+  $exitCode = 0
+  try {
+    $global:LASTEXITCODE = 0
+    $out = & $runner -Batch @Batch 2>&1
+    if ($null -ne $LASTEXITCODE) { $exitCode = [int]$LASTEXITCODE }
+  } catch { $out = "ERROR: $_" }
+  $s = ($out -join "`n")
+  if ($s -match '(?m)^ERROR:.*ABORTED_BY_USER') {
+    Write-Host 'ERROR: ABORTED_BY_USER'
+    Exit-Script 9 'ABORTED_BY_USER'
+  }
+  if ($s -match '(?m)^ERROR:.*DAEMON_OUTDATED' -or $exitCode -eq 3) {
+    $msg = ($s -split "`n" | Where-Object { $_ -match '(?m)^ERROR:.*DAEMON_OUTDATED' } | Select-Object -First 1)
+    if (-not $msg) { $msg = 'ERROR: DAEMON_OUTDATED' }
+    Write-Host $msg
+    Exit-Script 10 'DAEMON_OUTDATED'
+  }
+  return $s
 }
 
 function Exit-Script([int]$code, [string]$status) {
-  if ($code -ne 0) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
+  if ($code -notin @(0, 9, 10)) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
   Write-Host "RESULT: $status"
   exit $code
 }

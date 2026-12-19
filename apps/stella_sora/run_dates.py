@@ -65,10 +65,26 @@ GIFT_Y0, GIFT_DY = 0.4330, 0.1153
 
 
 # ---------------------------------------------------------------- desktop bridge
+class FatalDaemonAbort(Exception):
+    """Daemon outdated or emergency user abort: stop immediately without taking a screenshot."""
+
+    def __init__(self, code, status, message):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
 def run_cu(*batch_cmds, timeout=45):
     cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(RUNNER), "-Batch", *batch_cmds]
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
-    return r.stdout + "\n" + r.stderr
+    out = r.stdout + "\n" + r.stderr
+    if re.search(r"(?m)^ERROR:.*ABORTED_BY_USER", out):
+        raise FatalDaemonAbort(9, "ABORTED_BY_USER", "ABORTED_BY_USER")
+    m = re.search(r"(?m)^ERROR:.*DAEMON_OUTDATED.*$", out)
+    if m or r.returncode == 3:
+        msg = m.group(0).strip() if m else "ERROR: DAEMON_OUTDATED"
+        raise FatalDaemonAbort(3, "DAEMON_OUTDATED", msg)
+    return out
 
 
 class Rect:
@@ -675,6 +691,10 @@ def main():
 
     try:
         code = run_all(args)
+    except FatalDaemonAbort as e:
+        print(f"ERROR: {e}")
+        print(f"RESULT: {e.status}")
+        code = e.code
     except (DateAbort, RuntimeError, subprocess.TimeoutExpired) as e:
         shot = REPO / "screenshots" / f"run_dates_fail_{time.strftime('%Y%m%d_%H%M%S')}.jpg"
         try:

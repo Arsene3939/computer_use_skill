@@ -52,13 +52,28 @@ if (-not $ScreenshotOut) {
 function Invoke-CU {
     param([string[]]$Cmds)
     $Cmds = @($Cmds | ForEach-Object { if ($_ -match '\s-Display\s' -or $_ -match '^wait\s') { $_ } else { "$_ -Display $Display" } })
+    $global:LASTEXITCODE = 0
     if ($Cmds.Count -eq 1) {
         $argStr = $Cmds[0]
         $out = & powershell -ExecutionPolicy Bypass -File $RunScript -Batch $argStr 2>&1
     } else {
         $out = & powershell -ExecutionPolicy Bypass -File $RunScript -Batch @Cmds 2>&1
     }
-    return ($out -join "`n")
+    $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+    $s = ($out -join "`n")
+    if ($s -match '(?m)^ERROR:.*ABORTED_BY_USER') {
+        Write-Host 'ERROR: ABORTED_BY_USER'
+        Write-Host 'RESULT: ABORTED_BY_USER'
+        exit 9
+    }
+    if ($s -match '(?m)^ERROR:.*DAEMON_OUTDATED' -or $code -eq 3) {
+        $msg = ($s -split "`n" | Where-Object { $_ -match '(?m)^ERROR:.*DAEMON_OUTDATED' } | Select-Object -First 1)
+        if (-not $msg) { $msg = 'ERROR: DAEMON_OUTDATED' }
+        Write-Host $msg
+        Write-Host 'RESULT: DAEMON_OUTDATED'
+        exit 3
+    }
+    return $s
 }
 
 function Get-Rand {

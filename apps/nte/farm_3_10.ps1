@@ -1,4 +1,4 @@
-param(
+﻿param(
   [int]$MaxRounds = 30
 )
 
@@ -7,8 +7,23 @@ $runner = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'run
 $rng = [System.Random]::new()
 
 function Invoke-CU([string[]]$Batch) {
+  $global:LASTEXITCODE = 0
   $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $runner -Batch $Batch 2>&1
-  return ($out -join "`n")
+  $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+  $s = ($out -join "`n")
+  if ($s -match '(?m)^ERROR:.*ABORTED_BY_USER') {
+    Write-Host 'ERROR: ABORTED_BY_USER'
+    Write-Host 'RESULT: ABORTED_BY_USER'
+    exit 9
+  }
+  if ($s -match '(?m)^ERROR:.*DAEMON_OUTDATED' -or $code -eq 3) {
+    $msg = ($s -split "`n" | Where-Object { $_ -match '(?m)^ERROR:.*DAEMON_OUTDATED' } | Select-Object -First 1)
+    if (-not $msg) { $msg = 'ERROR: DAEMON_OUTDATED' }
+    Write-Host $msg
+    Write-Host 'RESULT: DAEMON_OUTDATED'
+    exit 3
+  }
+  return $s
 }
 
 function Is-Gold([string]$hex) {

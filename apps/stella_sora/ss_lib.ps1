@@ -6,8 +6,8 @@
 #
 # Coordinates are in a 1600x900 base (scaled to each instance's real resolution from `ldconsole list2`).
 # Instances: SS-Init detects each instance's server from its installed package (com.YoStarJP.* -> JP / OCR
-# lang ja, com.Stargazer.* -> TW / OCR default zh-Hant), so any index works (layout since 2026-12-18: 0 = JP, 2 = TW, 1 = Blue Archive only;
-# a server on a non-default index is logged as e.g. "TW#3"). Fallback when detection fails: 0 = JP, 2 = TW. A $SS_Lang hashtable set before
+# lang ja, com.Stargazer.* -> TW / OCR default zh-Hant), so any index works (per-machine index mapping lives in
+# local\preference.md; a server on a non-default index is logged as e.g. "TW#3"). Fallback when detection fails: 0 = JP, 2 = TW. A $SS_Lang hashtable set before
 # dot-sourcing pins the OCR language per index.
 
 $ErrorActionPreference = 'Stop'
@@ -25,17 +25,27 @@ $script:SS_Res    = @{}
 $script:SS_Pics   = @{}
 
 # $env:SS_AGENT_ID (optional): agent id passed to the daemon, so calls pass while this agent holds a Display Lease.
-# `exec` counts as a write command in the daemon: it takes the input lock (serialized with every other agent's
-# GUI batches) and is refused with DISPLAY_LEASE_DENIED while another agent leases the primary display
-# -> wait and retry (leases of other agents are short). ABORTED_BY_USER -> exit 9 at once (no retry).
+# Since PR #8, headless `exec` bypasses the Input Lock, Display Lease, and User Lock; the retry loop below
+# stays as a safeguard if any non-headless command hits DISPLAY_LEASE_DENIED/CONFLICT.
+# ABORTED_BY_USER -> exit 9 at once; DAEMON_OUTDATED (or runner exit code 3) -> exit 3 at once (no retry).
 $script:SS_Agent = $env:SS_AGENT_ID
 function Invoke-CU([string[]]$Batch) {
   for ($try = 0; ; $try++) {
+    $exitCode = 0
     try {
+      $global:LASTEXITCODE = 0
       $out = if ($SS_Agent) { & $SS_Runner -AgentId $SS_Agent -Batch @Batch 2>&1 } else { & $SS_Runner -Batch @Batch 2>&1 }
+      if ($null -ne $LASTEXITCODE) { $exitCode = [int]$LASTEXITCODE }
     } catch { $out = "ERROR: $_" }
     $s = (($out | ForEach-Object { "$_" }) -join "`n")
-    if ($s -match 'ABORTED_BY_USER') { Write-Host 'ERROR: ABORTED_BY_USER'; Write-Host 'RESULT: ABORTED'; exit 9 }
+    if ($s -match '(?m)^ERROR:.*ABORTED_BY_USER') { Write-Host 'ERROR: ABORTED_BY_USER'; Write-Host 'RESULT: ABORTED'; exit 9 }
+    if ($s -match '(?m)^ERROR:.*DAEMON_OUTDATED' -or $exitCode -eq 3) {
+      $msg = ($s -split "`n" | Where-Object { $_ -match '(?m)^ERROR:.*DAEMON_OUTDATED' } | Select-Object -First 1)
+      if (-not $msg) { $msg = 'ERROR: DAEMON_OUTDATED' }
+      Write-Host $msg
+      Write-Host 'RESULT: DAEMON_OUTDATED'
+      exit 3
+    }
     if ($s -match 'DISPLAY_LEASE_(DENIED|CONFLICT)' -and $try -lt 120) {
       if ($try % 10 -eq 0) { Write-Host "[$(Get-Date -Format 'HH:mm:ss')] display leased by another agent -> waiting" }
       Start-Sleep -Milliseconds 1000; continue
