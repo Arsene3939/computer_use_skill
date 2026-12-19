@@ -1,7 +1,7 @@
 ﻿param(
   [ValidateSet('commissions', 'procurement', 'friends', 'shop', 'support', 'tower', 'tasks', 'pre_stamina', 'post_rescue', 'close_emus', 'lobby', 'one_date')]
   [string]$Step = 'pre_stamina',
-  [int[]]$Instances = @(0, 1)
+  [int[]]$Instances = @(0, 2)
 )
 
 # ステラソラ / 星塔旅人：daily fixed steps, per instance, every action gated on OCR of an Android screencap.
@@ -13,7 +13,7 @@
 #   .\daily_helper.ps1 -Step pre_stamina      # commissions -> procurement -> friends
 #   .\daily_helper.ps1 -Step post_rescue      # shop -> support -> tower -> tasks
 #   .\daily_helper.ps1 -Step close_emus       # ldconsole quit both instances, verify processes are gone
-#   .\daily_helper.ps1 -Step tower -Instances 1   # one step on one server
+#   .\daily_helper.ps1 -Step tower -Instances 2   # one step on one server (2 = TW)
 #   one_date (legacy, mouse + synchronizer) -> daily_helper_legacy.ps1
 if ($Step -eq 'one_date') { & (Join-Path $PSScriptRoot 'daily_helper_legacy.ps1') -Step one_date; exit $LASTEXITCODE }
 
@@ -225,7 +225,10 @@ function Do-CloseEmus([int[]]$which) {
     $l = SS-List
     $alive = @($which | Where-Object { $l.ContainsKey($_) -and $l[$_].Pid -gt 0 })
   } while ($alive.Count -and (Get-Date) -lt $deadline)
-  if ($alive.Count) {
+  # quitall would also stop instances that are not ours (e.g. another agent's instance) -> only when none run
+  $others = @($l.Keys | Where-Object { $which -notcontains $_ -and $l[$_].Pid -gt 0 })
+  if ($alive.Count -and $others.Count) { SS-Log "  still running: $($alive -join ',') (no quitall: other instances $($others -join ',') are running)" }
+  elseif ($alive.Count) {
     SS-Log "  still running: $($alive -join ',') -> quitall"
     $null = SS-Ld 'ldconsole.exe quitall'
     Start-Sleep -Seconds 5

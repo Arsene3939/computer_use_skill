@@ -9,7 +9,8 @@ app-specific operational guides.
 2. Read `local\preference.md` if present — it holds user-specific display rules, accounts,
    daily routes, and wrap-up habits (gitignored; copy from `preference.example.md`).
 3. Read the corresponding app guide in `apps\<app>\CLAUDE.md`:
-   - `apps\fl_studio\CLAUDE.md` — FL Studio（DAW；音訊設定／錄音疑難排解）
+   - `apps\blue_archive\CLAUDE.md` — 蔚藍檔案／ブルーアーカイブ (Blue Archive：台服／國際服 PC 與 LDPlayer、日服 PC)
+   - `appsl_studio\CLAUDE.md` — FL Studio（DAW；音訊設定／錄音疑難排解）
    - `apps\honkai_star_rail\CLAUDE.md` — 崩壞：星穹鐵道 (Honkai: Star Rail)
    - `apps\hoyoplay\CLAUDE.md` — HoYoPlay 啟動器
    - `apps\mspaint\CLAUDE.md` — 小畫家 (MS Paint, Windows 11)
@@ -20,6 +21,10 @@ app-specific operational guides.
 ## Maintenance rules
 - Keep generic UI/mechanics/script learnings in `apps\<app>\CLAUDE.md` so Claude Code, Gemini,
   and Codex stay in sync.
+- App notes (`apps\**\*.md`) hold **only preference-independent experience**: UI, mechanics,
+  coordinates, script usage, pitfalls. Anything that depends on the user's choices — which
+  accounts/servers/instances exist, daily scope and routes, team or target choices, inventory,
+  personal progress, wrap-up habits — belongs in `local\preference.md` only (no copies in notes).
 - Keep personal account details, UIDs, display setups, and personal routines in
   `local\preference.md` — never commit personal data into shared guides.
 

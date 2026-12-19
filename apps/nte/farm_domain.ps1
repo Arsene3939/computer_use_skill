@@ -50,6 +50,7 @@ function Invoke-LeaseRenew {
     Renew-CUScriptSession $runner $AgentId $Display $script:LeaseCfg.TtlSec $script:LeaseCfg.RenewIntervalSec
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
+    if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 3 'DAEMON_OUTDATED' }
     if ($_.Exception.Message -like '*DISPLAY_LEASE_CONFLICT*') { $script:LeaseHeld = $false; Exit-Script 5 'DISPLAY_LEASE_LOST' }
   }
 }
@@ -67,6 +68,7 @@ function Invoke-CU([string[]]$Batch) {
     return $res
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
+    if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 3 'DAEMON_OUTDATED' }
     return "ERROR: $($_.Exception.Message)"
   }
 }
@@ -75,7 +77,7 @@ function Invoke-CU([string[]]$Batch) {
 function Exit-Script([int]$code, [string]$status) {
   $st = if ($code -eq 0) { 'done' } elseif ($code -eq 9) { 'aborted' } else { 'error' }
   Write-Heartbeat 'exit' $st "code=$code $status"
-  if ($code -ne 0 -and $code -ne 9 -and $script:LeaseHeld) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
+  if ($code -ne 0 -and $code -ne 9 -and $code -ne 3 -and $script:LeaseHeld) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
   if ($script:LeaseHeld) {
     $script:LeaseHeld = $false
     Exit-CUScriptSession $runner $AgentId $Display
@@ -376,6 +378,7 @@ try {
   $script:LeaseHeld = $true
 } catch {
   if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
+  if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 3 $_.Exception.Message }
   Exit-Script 5 $_.Exception.Message
 }
 try {
