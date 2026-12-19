@@ -6,8 +6,10 @@
   Architecture:
   - Multi-connection NamedPipeServerStream (up to 16 concurrent instances) + STA RunspacePool.
   - RW Concurrency: Read-only commands (screenshot, ocr, snapshot, find, pixel, wait_*, windows,
-    screen_size, cursor_position) and headless UIA actions execute concurrently without blocking
-    the input queue; write/input commands serialize through CU.DaemonScheduler's Input Queue.
+    screen_size, cursor_position) and headless commands (exec, uia_invoke, uia_set_value, uia_toggle)
+    execute concurrently without blocking the input queue (headless bypasses Input Lock, Display Lease,
+    and User Lock; still honors Emergency Abort); write/input commands serialize through
+    CU.DaemonScheduler's Input Queue.
   - Atomic Batch Input Lock: Any batch containing write/input commands holds the Input Lock across
     the batch so activate + clipboard + click + type execute atomically.
   - User Preemption (Highest Priority): Physical mouse movement/clicks or keyboard presses detected
@@ -28,7 +30,7 @@
     __abort [-Reason <text>] | __abort_status | __abort_clear | __abort_config -Hotkey <spec>
     __leases | __lease -Agent <id> -Display <disp> [-TtlSec <n>] | __release -Agent <id> [-Display <disp>]
     __lock -Agent <id> [-TtlSec <n>] | __unlock -Agent <id>
-  The pipe only accepts the current user. Restart the daemon after editing cu_native.cs.
+  The pipe only accepts the current user. Restart the daemon after editing cu_daemon.ps1 or cu_native.cs.
 #>
 $ErrorActionPreference = 'Stop'
 $dir = $PSScriptRoot

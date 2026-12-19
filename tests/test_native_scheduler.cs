@@ -1,4 +1,4 @@
-// Comprehensive 40-scenario test suite for CU.UserPreempt, CU.DaemonScheduler, and game-daily workflows.
+// Comprehensive 70-scenario test suite for CU.UserPreempt, CU.DaemonScheduler, and game-daily workflows.
 // C# 5 compatible. Run on Windows via .\tests\run_unit_tests.ps1 or on Linux via mcs + mono.
 using System;
 using System.Collections.Generic;
