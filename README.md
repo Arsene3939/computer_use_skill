@@ -12,18 +12,27 @@ computer_use_skill/
 ├─ cu_native.cs             # C# 原生層（自動編譯快取至 bin\cu_native.dll）
 ├─ cu_daemon.ps1            # Session 1 常駐提權伺服器（Named Pipe \\.\pipe\cu_daemon）
 ├─ run_in_session1.ps1      # Daemon 客戶端（支援從 SSH / Session 0 跨 Session 操控桌面）
+├─ config.json              # 預設設定（Preempt、緊急中止熱鍵、Daemon 參數等）
+├─ cu_config.ps1            # 設定讀取與覆寫合併（config.json + local\config.json）
+├─ task_timer.ps1           # 任務計時與用量報告腳本
+├─ statusline_usage.ps1     # Claude Code statusLine 用量快取腳本
+├─ agy_usage.ps1            # Antigravity (agy) 用量快取腳本
 ├─ install.ps1              # 一鍵建立各 Agent skill Junction 並初始化 local\preference.md
 ├─ preference.example.md    # 個人偏好範本
+├─ tools/                   # 輔助工具（如 rapidocr_worker.py）
 ├─ apps/                    # 各 App／遊戲的通用操作指南與腳本（不含個人帳號資訊）
+│  ├─ _common.ps1           # 各遊戲腳本共用輔助函式
 │  ├─ blue_archive/
+│  ├─ fl_studio/
 │  ├─ honkai_star_rail/
 │  ├─ hoyoplay/
 │  ├─ mspaint/
 │  ├─ nte/
 │  ├─ stella_sora/
 │  └─ wuthering_waves/
-├─ local/                   # [gitignored] 個人偏好檔 local\preference.md（可在此獨立 git init 追蹤）
-├─ tests/                   # 手動環境診斷腳本（UIA、輸入、解析度等）
+├─ local/                   # [gitignored] 個人偏好檔 local\preference.md 與設定覆寫 local\config.json（可在此獨立 git init 追蹤）
+├─ mcp_test/                # MCP 測試與比較實驗腳本
+├─ tests/                   # 自動化單元測試、冒煙測試與環境診斷腳本（UIA、輸入、解析度等）
 └─ roadmap.md               # 後續改良規劃
 ```
 
@@ -131,8 +140,9 @@ Start-ScheduledTask -TaskName 'ComputerUse_Daemon_Logon'
 #### 驗證與常用管理指令
 
 ```powershell
-# 確認 daemon 狀態與螢幕解析度（成功回傳顯示器列表即代表正常）
+# 確認 daemon 狀態、版本新鮮度與螢幕解析度（成功回傳顯示器列表即代表正常）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 -Daemon status
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 -Daemon check
 powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 screen_size
 
 # 其他管理指令（重啟需管理員權限或已註冊的提權排程任務；日誌位於 state\daemon.log）
@@ -149,7 +159,7 @@ git pull
 ```
 
 - **只改了 `SKILL.md`、`apps/`、`computer_use.ps1`**：立刻生效，無需重啟。
-- **改了 `cu_daemon.ps1` 或 `cu_native.cs`**：若當下未重開機且 daemon 正在背景執行，請重啟一次 daemon 讓新版程式與重編的 DLL 立即生效（不手動重啟的話，下次重開機後首次呼叫也會自動載入最新版）：
+- **改了 `cu_daemon.ps1` 或 `cu_native.cs`**：daemon 啟動時會將兩檔的 SHA-256 指紋寫入 `state\daemon_fingerprint.json`，之後每次呼叫（或執行 `-Daemon check`）會自動比對。若偵測到版本不符會立即回傳 `ERROR: DAEMON_OUTDATED`（exit code `3`）並阻擋執行，**必須先以管理員權限重啟 daemon 才會恢復**：
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 -Daemon restart
   ```

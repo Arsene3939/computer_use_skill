@@ -37,14 +37,15 @@ exit code：`0` 完成／`2` 找不到領獎點／`3` 遊戲未執行／`4` 開�
 
 ### 高優先：`cu_daemon` 多 Agent／多螢幕管控 ＋ 防卡死改造
 
-背景與現有瓶頸：
-- **實作層衝突**：`cu_daemon.ps1` 目前是單連線（`maxNumberOfServerInstances = 1`）、單執行緒循序處理，且指令無外層逾時；`run_in_session1.ps1` 連上後是無限 `ReadLine()`，連線逾時僅 500 ms 且失敗會誤判重啟 daemon（被 mutex 擋住導致 30 秒後回 `daemon did not come up`）。另外 `snapshot.json` 全域共用會互蓋、寫入座標也沒有螢幕邊界檢查。
+背景與現有瓶頸（以下升級項目已完成）：
+- **原先實作層瓶頸（已解決）**：舊版 `cu_daemon.ps1` 為單連線（`maxNumberOfServerInstances = 1`）、單執行緒循序處理，且指令無外層逾時；`run_in_session1.ps1` 連上後為無限 `ReadLine()`、500 ms 逾時誤判重啟，且 `snapshot.json` 全域共用、寫入座標無螢幕邊界檢查。
 - **Windows 單一桌面硬限制**：同一個 `WinSta0\Default` 桌面即使有多螢幕，仍共用 1 隻滑鼠游標（`SendInput`）、1 個前景焦點（`ForceForeground`）、1 個剪貼簿；Windows 虛擬桌面（Win+Tab）與 `CreateDesktop` 皆無法解除此限制。
 
 #### 單一 `cu_daemon` 升級為「多連線 ＋ 讀寫分離 ＋ 輸入排程器 ＋ 螢幕圍欄」
 - [x] **多連線 Accept 與讀寫分離（RW Concurrency）**：
   - `cu_daemon.ps1` 改支援多連線收件與背景 worker，避免單一耗時指令卡死整條 pipe。
-  - **Read-Only 指令並行**：`screenshot`、`ocr`、`snapshot`、`find`、`pixel`、`wait_for`、`wait_change`、`wait_stable`、`wait_pixel`、`windows`、`screen_size` 可跨多螢幕同時執行、互不阻塞。
+  - **Read-Only 指令並行**：`screenshot`、`ocr`、`snapshot`、`find`、`pixel`、`wait_for`、`wait_change`、`wait_stable`、`wait_pixel`、`windows`、`cursor_position`、`ocr_status`、`screen_size` 可跨多螢幕同時執行、互不阻塞。
+  - **Headless 指令免鎖並行**：`exec` 與 `uia_invoke`、`uia_set_value`、`uia_toggle` 繞過 Input Lock、Display Lease 與 User Lock（僅遵循緊急中止 `ABORTED_BY_USER`），不阻塞 GUI 寫入排程。
   - **Write / Input 指令序列化**：`click`、`drag`、`path`、`type`、`key`、`key_hold`、`scroll`、`activate`、`clipboard`、`launch` 統一進入 daemon 內部的 **Input Queue（單一 Mutex）** 依序執行。
 - [x] **client 排隊與讀取逾時保護**：
   - 修改 `run_in_session1.ps1`：區分「daemon 未啟動」與「連線排隊忙碌中」，消除 500 ms 誤判重啟；`Send-Request` 的 `ReadLine()` 改為非同步讀取＋逾時（預設約 60 秒），逾時強制重啟 daemon（結束舊程序、清 mutex），保持向下相容。
@@ -57,9 +58,9 @@ exit code：`0` 完成／`2` 找不到領獎點／`3` 遊戲未執行／`4` 開�
   - 提供帶 TTL 的顯式租約指令（`__lock -Agent <id> -TtlSec <n>` / `__unlock`）供跨回合連續操作使用，TTL 到期自動釋放防死鎖。
   - 記錄各螢幕 `lastFocusedHwnd`，寫入前自動還原目標視窗焦點。
 - [x] **OCR 等待加時限**：
+  - `computer_use.ps1` 與兩支 `marker_finder.ps1` 的 WinRT `task.Wait(-1)` 改為有限等待（如 10 秒），逾時當作讀不到。
 - [x] **使用者輸入最高優先權與 1.5 秒 Preempt Lock（`CU.UserPreempt`，可透過 `config.json` / `local\config.json` 自訂）**：
   - 以低階 Hook（`WH_MOUSE_LL` + `WH_KEYBOARD_LL`）預設僅過濾自身 `SendInput`（`CU_EXTRA_INFO` 標記，可透過 `preempt.ignore_external_injected` 切換嚴格實體模式），讓實體鍵鼠、遠端桌面、觸控與外部腳本皆可共用同一個僅擋 CU 的 1.5 秒 Preempt Lock 並觸發緊急中止熱鍵，立即暫停正在執行的腳本輸入原語與 daemon `-Batch` 排程，並持有 1.5 秒滑動 Preempt Lock（含按鍵長按／左鍵拖曳中斷自動放開、即時歸還游標與視窗焦點、pipe 斷線取消殘留 batch 與可選 `max_wait_sec`），鎖定釋放後自動接續原操作與排程。
-  - `computer_use.ps1` 與兩支 `marker_finder.ps1` 的 WinRT `task.Wait(-1)` 改為有限等待（如 10 秒），逾時當作讀不到。
 
 #### 減少桌面輸入競爭與架構擴充（搭配方案 A）
 - [x] **方案 B — 不搶焦點／游標的無頭操作（UIA Pattern）**：已在 `cu_native.cs` 與 `computer_use.ps1` 實作 `uia_invoke`、`uia_set_value`、`uia_toggle`（`InvokePattern`、`ValuePattern.SetValue`、`TogglePattern`）；瀏覽器類獨立 profile Playwright／CDP 視後續任務需求整合。

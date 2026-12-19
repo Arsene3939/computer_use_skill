@@ -11,8 +11,8 @@
   - **必須在互動桌面（Session 1）執行**：`ldconsole` / `ld.exe` 從 Session 0 看不到模擬器（`not found emulator!`、`runninglist` 為空）。
     經 SSH 時可用 daemon `launch -Text <桌面捷徑或自建 .lnk>` 啟動；遊戲本身不需提權，直接雙擊桌面圖示也可（不會跳 UAC）。
     經 `run_in_session1.ps1` 傳捷徑「名稱」曾回 `No shortcut ... matching`，改傳 `.lnk` **完整路徑**即可。
-  - **不可**用 daemon `exec` 前景長時間跑 `launch.py`：daemon 把 `exec` 當寫入指令，整段期間持有輸入鎖 → 所有 agent 的 GUI／`exec` 都被卡住。改用
-    `run_in_session1.ps1 -AgentId <id> exec -Text 'start "" /min <venv>\python.exe apps\stella_sora\launch.py --instances 0,2 --no-sync --no-pause' -Timeout 20`，再看 `launch.log` 的 `=== done`。需排版時先 `__lease`，`exec` 也要帶同一 `-AgentId`，否則被自己的 lease 拒絕（`DISPLAY_LEASE_DENIED ... caller agent=''`）。
+  - `run_in_session1.ps1 exec` 現為 headless 指令，繞過 Input Lock、Display Lease 與 User Lock（僅遵循緊急中止 `ABORTED_BY_USER`），不會卡住其他 agent 的 GUI 或 `exec`；但仍建議以背景啟動避免單次指令逾時：
+    `run_in_session1.ps1 exec -Text 'start "" /min <venv>\python.exe apps\stella_sora\launch.py --instances 0,2 --no-sync --no-pause' -Timeout 20`，再看 `launch.log` 的 `=== done`。
   - 日誌：`apps\stella_sora\launch.log`（gitignored），結束行 `=== done`，失敗時 `FAILED:` + traceback（主控台會停留 120 s）。
 - 流程：`ldconsole launch` → 等 `list2` 的 `android_started` 與 `sys.boot_completed` → 視窗排在**主螢幕工作區內**
   （第 1 個實例右上、第 2 個左下）→ 開同步器 → `ldconsole runapp` → 依截圖狀態機點到大廳。冷啟動實測約 1.5–2.5 分。
@@ -48,7 +48,7 @@
 ## 自動化腳本（建議：逐服 `ss_lib` 系列）
 - **`ss_lib.ps1`（共用庫）**：`SS-Tap`（`ld -s <i> input tap`，1600×900 基準）、`SS-Swipe`、`screencap` → `ocr -Image`（JP `-Lang ja`、TW 繁中）判讀；全部經 daemon 的 `exec` 在 Session 1 執行，視窗位置、重疊、同步器開／關／壞掉都不影響。
   - `SS-Init` 以套件偵測每個實例的服，不在預設位置（JP=0、TW=2）的實例日誌標成 `TW#3` 之類；偵測失敗退回 0=JP、2=TW。
-  - `$env:SS_AGENT_ID` 有值時所有 daemon 呼叫帶 `-AgentId`；收到 `DISPLAY_LEASE_DENIED/CONFLICT` 會每秒重試（最多 2 分，日誌 `display leased by another agent -> waiting`）；收到 `ABORTED_BY_USER` 立刻 `exit 9`。
+  - `$env:SS_AGENT_ID` 有值時所有 daemon 呼叫帶 `-AgentId`；`exec` 現為 headless 指令，繞過 Input Lock、Display Lease 與 User Lock（僅遵循緊急中止）；若其他受限指令收到 `DISPLAY_LEASE_DENIED/CONFLICT` 會每秒重試（最多 2 分，日誌 `display leased by another agent -> waiting`）；收到 `ABORTED_BY_USER` 立刻 `exit 9`。
   - 截圖檔名含 index（`cu_ss_<i>.png`、`_stella_launch_<i>.png`），不同實例共用 Pictures 資料夾不會互蓋；但**同一實例**不可同時跑兩支 ss 腳本（同檔名）。
 - **`daily_helper.ps1`**（逐服 Android 輸入＋OCR 等待）：
   - 流程原則：每步先**回大廳並以 OCR 確認** → 點圖示後**等頁面標題**才動作 → 按鈕**以文字定位**點擊 → 點空白直到頁面錨點文字回來且無「獲得道具」類彈窗 → 回大廳再確認。各實例依序各跑一次；任何一步失敗印 `FAIL` 並以 `RESULT: FAILED (...)` exit 1。
@@ -70,7 +70,7 @@
 
 ### 舊版（滑鼠＋同步器，僅備用）
 需兩服視窗都在、同步器正常（主控＝日服右上、從屬＝台服左下）；同步器壞掉時不可用。
-- **`run_dates.py`**（需 venv，如桌面 `Desktop\tools\game\.venv\Scripts\python.exe` 或本機 `.venv\Scripts\python.exe`）：心鏈邀約 5/5，OCR 為 OneOCR → RapidOCR（PP-OCRv6 中／日）`Scale=1` 各服獨立尋人；捲動用 `path -Steps 35 -HoldAt 1 -HoldAction 'wait:300'` 消除慣性；`--extra-jp`／`--extra-tw` 覆寫指定角色（否則讀 `preference.md` 的 `台服：`／`日服：` 或 `台服指定：`／`日服指定：`）；`--offline-test` 以截圖做離線驗證。
+- **`run_dates.py`**（需 venv，如 `<venv>\python.exe` 或本機 `.venv\Scripts\python.exe`；個人路徑見 `local\preference.md`）：心鏈邀約 5/5，OCR 為 OneOCR → RapidOCR（PP-OCRv6 中／日）`Scale=1` 各服獨立尋人；捲動用 `path -Steps 35 -HoldAt 1 -HoldAction 'wait:300'` 消除慣性；`--extra-jp`／`--extra-tw` 覆寫指定角色（否則讀 `preference.md` 的 `台服：`／`日服：` 或 `台服指定：`／`日服指定：`）；`--offline-test` 以截圖做離線驗證。
   - 結果：`RESULT: DONE` exit 0 只在兩服都讀到 `5/5`；未滿或讀不到 → `INCOMPLETE` exit 1；畫面不符預期（25 s＋再快轉 10 s 仍未到送禮選項、點 8 次仍沒回邀約頁、超過 `--max-minutes`（預設 20））→ **停止不盲點**，截圖存 `screenshots\run_dates_fail_*.jpg`，`RESULT: FAILED (...)` exit 2。
   - 約會後「回邀約頁」判定的台服標題 OCR 區為 `(0.03,0.14,0.20,0.16)`（高度只給 `0.10` 會只框到手機時鐘）。
   - 好感等級以 `Scale=1` 精準裁切（避開「增加 2 倍」文字）在送禮頁讀取。
@@ -110,15 +110,15 @@
 
 ## 並行執行（多服同時）
 - **指令模式**：
-  1. 啟動：見上方 `launch.py` 的 `start "" /min` 寫法（不可前景 `exec`）。
+  1. 啟動：見上方 `launch.py` 的 `start "" /min` 寫法（避免單次指令逾時）。
   2. 每個逐服步驟：`$env:SS_AGENT_ID='<id>'; ss_parallel.ps1 -Script <daily_helper.ps1|run_dates_ld.ps1|run_hunt_ld.ps1|run_rescue_ld.ps1> [-ScriptArgs ...] -Instances 0,2`（> 170 s 的用 `run_in_background`）。一個工具呼叫涵蓋所有服。
   3. 管線化：一服先結束的步驟可立刻對該服開下一步（例：某服救援先完成 → 先跑該服 `post_rescue`）。
 - **實測耗時（兩服並行）**：`pre_stamina` 111 s（逐服依序約 2 倍）；邀約每服 5 次約 4–5 分；`run_hunt_ld` 約 1 分 45 秒；救援 8 場＋4 場交錯約 6.5 分；`post_rescue` 約 2.5 分／服。
 - **限制與陷阱**：
-  - `exec` 走 daemon 輸入鎖：並行時 screencap／tap 會在 daemon 排隊（OCR 唯讀、可並行），所以加速約 1.6–1.9 倍而非 2 倍；另一 agent 持有 Display Lease 時 `exec` 會被拒（`ss_lib` 會重試）。
+  - `exec` 現為 headless 指令，繞過 Input Lock、Display Lease 與 User Lock（僅遵循緊急中止 `ABORTED_BY_USER`），可與其他 GUI 操作及多實例 `screencap`／`tap`／OCR 並行執行，不會受另一 agent 的 Display Lease 阻擋（單純執行多實例 `ss_parallel` 時仍受機器資源與模擬器本身吞吐影響）。
   - OCR 語言靠套件偵測，不會混用；`ss_parallel` 子程序強制 UTF-8 輸出＋`-OutputFormat Text`（否則 Write-Host 變 CLIXML、日文變 `?`）。
   - PowerShell 陷阱：`if ($Instances | Where-Object {...})` 在結果是實例 `0` 時為假 → 一律用 `@(...).Count`。
-- **待改進**：耗體力（活動掃蕩／素材調達／尾數補基礎研修）仍手動 → 可寫成 `run_stamina_ld.ps1`，依 `preference.md` 的設定自動選關；`launch.py` 加 `--detach`，或 daemon 把 `exec` 視為 headless（不取輸入鎖／不檢查 lease，需重啟 daemon，等沒有其他 agent 時再改）；`run_dates_ld` 改在送禮後讀等級。
+- **待改進**：耗體力（活動掃蕩／素材調達／尾數補基礎研修）仍手動 → 可寫成 `run_stamina_ld.ps1`，依 `preference.md` 的設定自動選關；`launch.py` 加 `--detach`；`run_dates_ld` 改在送禮後讀等級。
 
 ## 舊腳本（`stella_sora_launch.orig.py`）crash／失效原因（已修）
 1. 啟動模擬器 1 秒後就 `getWindowsWithTitle('台'/'日')[0]`，視窗還沒出現 → `IndexError`；單字標題也可能抓錯別的視窗。

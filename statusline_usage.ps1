@@ -1,7 +1,7 @@
-# Claude Code statusLine command.
+﻿# Claude Code statusLine command.
 # Caches subscription rate-limit usage (5h / weekly) to state\usage.json so agents can read it
 # (task_timer.ps1), and prints a short status line.
-# settings.json: "statusLine": {"type":"command","command":"powershell -NoProfile -ExecutionPolicy Bypass -File D:/Agent/computer_use_skill/statusline_usage.ps1 -Mirror D:/Agent/game_translator_skill/state"}
+# settings.json: "statusLine": {"type":"command","command":"powershell -NoProfile -ExecutionPolicy Bypass -File <repo-path>/statusline_usage.ps1 -Mirror <extra-state-dir>"}
 # -Mirror: extra state dirs (comma/semicolon separated) that also get a copy of usage.json
 # rate_limits is only sent for claude.ai Pro/Max subscribers, after the first API response of a session.
 param([string]$Mirror)
