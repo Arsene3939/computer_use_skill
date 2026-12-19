@@ -13,6 +13,9 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
    - `1` (interactive) -> call `computer_use.ps1` directly.
    - `0` (e.g. shell over SSH) -> call `run_in_session1.ps1` with the **same args**. It talks to a resident
      daemon (`cu_daemon.ps1`, started automatically, elevated + hidden) over a named pipe: ~30-150 ms per command.
+   - **Gotcha**: from a Session-1 shell, a *non*-`-Batch` `run_in_session1.ps1 <action>` runs `computer_use.ps1` in-process
+     (your own, usually non-elevated token), not in the daemon. Against elevated apps (games/launchers), `exec`
+     then fails (e.g. `SetWindowPos` -> error 5) and input can be dropped by UIPI. Use `-Batch "<action> ..."` to force the daemon.
 2. `screen_size` - resolution can change between runs; never reuse old coordinates.
 3. Check `local\preference.md` (if present) for user-specific display rules (e.g., which display is
    reserved for the terminal and must not be touched), accounts, and habits. Default target display
