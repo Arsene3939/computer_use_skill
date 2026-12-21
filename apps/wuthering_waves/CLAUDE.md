@@ -65,5 +65,5 @@
 - 「第二索拉：未名之夢」攻略、座標、自動化腳本（`dream_helper.ps1`）與踩雷經驗見 `minigame_unnamed_dream.md`；個人進度放 `..\..\local\wuthering_waves_dream_progress.md`。
 
 ## 收尾
-- 關閉遊戲：`activate -Text '鳴潮'` → `alt+f4` 直接結束；需保留當局進度時改用遊戲內正常離開。視窗消失後 `Client-Win64-Shipping` 仍會殘留約 10–40 秒才結束，用 `WaitForExit` 等待即可。
+- 關閉遊戲：`activate -Text '鳴潮'` → `alt+f4` 直接結束；需保留當局進度時改用遊戲內正常離開。視窗消失後 `Client-Win64-Shipping` 仍會殘留約 10–40 秒才結束，用輪詢等待（`Wait-Process` 實測可能立即返回）。啟動器「KURO GAMES」對 `alt+f4` 無反應 → 經 daemon `exec -Text "taskkill /F /IM launcher_main.exe"`。
 - 每日刷新在 **04:00**（非午夜），`F4` 右上會顯示剩餘時間。
