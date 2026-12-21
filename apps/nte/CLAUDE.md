@@ -7,6 +7,7 @@
   - 指定 `-Display <n>` 時啟動器仍可能開在主螢幕：再下 `activate -Text NTEGlobalGame -Display <n>` 即會移到目標螢幕。
   - 從 bash 呼叫時輸出為 CP950，接 `| iconv -f CP950 -t UTF-8` 才看得懂中文 OCR。
 - 啟動器標題「異環」（程序 `NTEGlobalGame`），約 8 s 內出現，「開始遊戲」約 `1456, 792`；按下後遊戲本體 `HTGame`（視窗標題實為 `NTE  `，後有空白）需十餘秒出現，更新後著色器編譯需數分鐘。
+- 舊版啟動器可能彈「全新啟動器已啟動」（舊版已停用）→ 按「立即體驗」自動下載新版啟動器（數秒）→「確定」後重開，程序名仍為 `NTEGlobalGame`（2026-12-21 起為 1.0.8.1219）。
 - 啟動器有新版時右下按鈕為「開始更新」（顯示當前／最新版本），點後下載（1.2G 約 7 分），完成後變「開始遊戲」：可 `wait_for -Condition ocr -Text '開始遊戲' -Timeout 540` 等待。進遊戲後標題頁可能再下載少量資源（底部進度條到 100% 後才出「進入遊戲」）。
 - 即使啟動器無更新，標題頁底部也可能顯示「資源校驗中 N%」約 3 分鐘（實測約 170 s），之後才出「進入遊戲」（約 `946, 931`）：用 `wait_for -Condition ocr -Text '進入遊戲' -Timeout 165` 等，逾時就再等一次；`wait_for` 超過 Display Lease TTL 90 s 時，下一批先重新 `__lease`。
 - 標題頁「進入遊戲」完全無反應（但設定／伺服器可正常點）多為登入狀態異常，登出重新登入即可恢復。
@@ -66,4 +67,4 @@
 3. **領獎**：`F1` 每日卡片與禮盒、`F2` 通行證。若要經卡片「前往」領一咖舍收益，排在領其他卡之前（見上）。
 
 ## 收尾
-- 關閉遊戲：`activate -Text NTE` → `alt+f4`（無確認框；視窗立即消失，`HTGame` 程序約 10–60 s 後才結束）。啟動器 `NTEGlobalGame` 無可見視窗、會留在背景，要關可 `Stop-Process -Name NTEGlobalGame`。啟動器是提權程序：從未提權的 shell 執行 `Stop-Process` 會靜默失敗，需改經 daemon：`run_in_session1.ps1 -Batch "exec -Text 'powershell -NoProfile -Command Stop-Process -Name NTEGlobalGame -Force'"`。
+- 關閉遊戲：`activate -Text NTE` → `alt+f4`（無確認框；視窗立即消失，`HTGame` 程序約 10–60 s 後才結束；請輪詢，`Wait-Process` 可能立即返回）。啟動器 `NTEGlobalGame` 無可見視窗、會留在背景；新版啟動器另有 `NTEGlobalBrowser`、`NTEGlobalWebBooster`×N。皆為提權程序：從未提權的 shell 執行 `Stop-Process` 會靜默失敗，需改經 daemon：`run_in_session1.ps1 -Batch "exec -Text 'taskkill /F /IM NTEGlobalGame.exe /IM NTEGlobalBrowser.exe /IM NTEGlobalWebBooster.exe'"`。

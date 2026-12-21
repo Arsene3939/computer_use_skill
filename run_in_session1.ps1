@@ -166,14 +166,21 @@ if (Test-Path -LiteralPath $cfgLoader) {
     }
   } catch {}
 }
+# One-line restart command the user can paste into cmd.exe or PowerShell (-ExecutionPolicy Bypass: not blocked
+# by execution policy / Mark-of-the-Web). Works non-elevated once the elevated scheduled task exists.
+function Get-DaemonRestartCommand {
+  return "powershell -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $dir 'run_in_session1.ps1')`" -Daemon restart"
+}
+function Format-DaemonOutdatedMessage([string]$pidText, [string]$changedText) {
+  return "ERROR: DAEMON_OUTDATED: running daemon (pid=$pidText) is older than disk files ($changedText). Stop and ask the user to run this in cmd.exe: $(Get-DaemonRestartCommand)"
+}
 function Get-DaemonOutdatedMessage {
   if (-not (Test-DaemonAlive)) { return $null }
   if (-not (Get-Command Test-CUDaemonUpToDate -ErrorAction SilentlyContinue)) { return $null }
   $chk = Test-CUDaemonUpToDate $dir
   if ($chk.up_to_date) { return $null }
   $pidText = if ($null -ne $chk.running_pid) { "$($chk.running_pid)" } else { 'unknown' }
-  $changedText = ($chk.changed_files -join ', ')
-  return "ERROR: DAEMON_OUTDATED: running daemon (pid=$pidText) is older than disk files ($changedText). Ask the user to restart the daemon with administrator privileges: run_in_session1.ps1 -Daemon restart"
+  return Format-DaemonOutdatedMessage $pidText ($chk.changed_files -join ', ')
 }
 
 $clientAgentId = ''
@@ -281,8 +288,7 @@ if ($parsedArgs.Count -ge 2 -and $parsedArgs[0] -eq '-Daemon') {
       $chk = Test-CUDaemonUpToDate $dir
       $pidText = if ($null -ne $chk.running_pid) { "$($chk.running_pid)" } else { 'unknown' }
       if (-not $chk.up_to_date) {
-        $changedText = ($chk.changed_files -join ', ')
-        Write-Output "ERROR: DAEMON_OUTDATED: running daemon (pid=$pidText) is older than disk files ($changedText). Ask the user to restart the daemon with administrator privileges: run_in_session1.ps1 -Daemon restart"
+        Write-Output (Format-DaemonOutdatedMessage $pidText ($chk.changed_files -join ', '))
         exit 3
       }
       "daemon ok (pid=$pidText up_to_date=True)"
