@@ -46,7 +46,11 @@
 - **跨平台點擊原則**：全流程一律使用**遊戲內按鈕座標＋OCR 核對**點擊（相容 Android 模擬器 `ld -s <i> "input tap x y"` 與 PC 滑鼠點擊），**不依賴 PC 鍵盤快捷鍵**（繁中／日服 16:9 UI 按鈕位置一致）。
 - **座標基準與等比例換算**：下文座標以 16:9 **2560×1440** 為基準；**1920×1080** 乘 `0.75`、**1600×900（LDPlayer 9 預設）** 乘 `0.625`（PC 視窗化或副螢幕會有偏移，實際仍以 `screen_size` 與 OCR 為主）。
 - **台服 Android（1600×900）**：下文座標部分與實測不符，**以下方「台服 Android 實測差異」一節為準**（該節座標同為 2560 基準）。
-- **視窗聚焦與隔離**：Android 模擬器走 `ld` headless 不須佔用桌面鎖；PC 版送出點擊前務必先用 `windows` 確認當下視窗標題（繁中 PC 啟動器／視窗標題尚未實測），並依 `..\..\SKILL.md` 與 `..\..\AGENTS.md` 執行 `__lease` → `activate -Text "<實查視窗標題>"` → 操作 → `__release`；收尾方式依 `..\..\local\preference.md`。
+- **視窗標題與進程**：台服／國際服 PC 版進程為 `BlueArchive`、視窗標題為 `Blue Archive`（含空格，`alt+f4` 彈出「是否結束?」→ `Space`／點「確認」關閉）；日服 PC 版進程亦為 `BlueArchive`、視窗標題為 `BlueArchive`（無空格，`alt+f4` 彈出「ゲームを終了しますか?」→ `Enter`／點 `OK` 關閉）。可用精確標題區分並用 `activate -Display <n> -Text "<標題>"` 移至目標螢幕。
+- **視窗聚焦與隔離**：Android 模擬器走 `ld` headless 不須佔用桌面鎖；PC 版送出點擊前務必先用 `windows` 確認當下視窗標題（已知標題見上），並依 `..\..\SKILL.md` 與 `..\..\AGENTS.md` 執行 `__lease` → `activate -Text "<實查視窗標題>"` → 操作 → `__release`；收尾方式依 `..\..\local\preference.md`。
+- **活動劇情自動跳過腳本（台／日服 PC 版通用；腳本內部會用 `Space`／`Esc`，不適用 `ld` headless）**：`apps\blue_archive\skip_event_story.ps1`
+  - 用法：`powershell -ExecutionPolicy Bypass -File .\apps\blue_archive\skip_event_story.ps1 -Window "Blue Archive" -Display 1`（日服 `-Window "BlueArchive"`）。
+  - 功能：自動辨識目標螢幕解析度與位置、從活動 `Story` 分頁依序點擊最下方已解鎖 `入場`、檢查 `首次`/`初回` 標記（防重複進關浪費體力）、點選 `進入章節`/`任務開始`、自動點擊右上 `MENU` → `»`（SKIP）→ `Space` 跳過劇情、自動通過劇情戰鬥（`出撃`/`出擊` → `Battle Complete`/`VICTORY` → `OK`/`確認`）與獎勵彈窗，並自動檢查「後日談」與活動「任務／ミッション」一鍵領獎；內建防誤花青輝石保護（遇到 AP 不足／回復彈窗即按 `Esc` 並以 exit code `2` 安全停止）、Display Lease 與緊急中止檢查。
 
 ### 通用按鈕座標與防坑（必讀）
 - **確認／取消雙鈕彈窗（兩服共通）**：

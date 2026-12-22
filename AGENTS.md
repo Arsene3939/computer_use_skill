@@ -11,6 +11,7 @@ app-specific operational guides.
 3. Read the corresponding app guide in `apps\<app>\CLAUDE.md`:
    - `apps\blue_archive\CLAUDE.md` — 蔚藍檔案／ブルーアーカイブ (Blue Archive：台服／國際服 PC 與 LDPlayer、日服 PC)
    - `appsl_studio\CLAUDE.md` — FL Studio（DAW；音訊設定／錄音疑難排解）
+   - `apps\genshin_impact\CLAUDE.md` — 原神 (Genshin Impact)
    - `apps\honkai_star_rail\CLAUDE.md` — 崩壞：星穹鐵道 (Honkai: Star Rail)
    - `apps\hoyoplay\CLAUDE.md` — HoYoPlay 啟動器
    - `apps\mspaint\CLAUDE.md` — 小畫家 (MS Paint, Windows 11)
