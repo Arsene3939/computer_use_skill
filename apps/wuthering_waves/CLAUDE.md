@@ -4,6 +4,7 @@
 
 ## 啟動與登入
 - **啟動方式**：透過提權 daemon 執行 `launch -Text '鳴潮'`（自動解析桌面／開始功能表捷徑指向的 `launcher.exe`，勿點擊圖示）。回報「no window detected within 10s」屬正常，啟動器視窗數秒後才出現。
+- **捷徑失效會卡死 daemon**：捷徑目標不存在時，`launch -Text '鳴潮'` 會退回 AppsFolder 開啟而卡住，最後 `DAEMON_READ_TIMEOUT`。啟動前先確認 `launcher.exe` 路徑存在；失效時改用完整路徑 `launch -Text '<安裝路徑>\launcher.exe'`（本機路徑見 `local\preference.md`）。
 - **視窗標題**：啟動器為「KURO GAMES」（程序 `launcher_main`），遊戲本體為「鳴潮」（程序 `Client-Win64-Shipping`）。帳號登入視窗也顯示 KURO GAMES 標誌，以程序區分。
 - **啟動器不吃座標點擊**（hover 會亮但不觸發）。Qt 對話框 UIA 看得到（與 HoYoPlay 相反），用 `snapshot -Window KRUpdateReminderDlg` 找按鈕再 `click -Label`；主頁「進入遊戲」先 `activate -Text 'KURO GAMES'` 再 `click_text`。啟動器更新後的「資源校驗」會自動跑完回主頁，不必介入。
 - **遊戲啟動極慢勿誤判卡死**：點進入遊戲 → 視窗約 1 分鐘出現 → 黑畫面約 1 分鐘 →（有更新或首次時）著色器編譯約 3–4 分鐘 → 標題頁，總計最長約 6 分鐘。可用 `wait_for -Condition ocr -Text '點擊連線'` 分段等，到後再截圖確認（底部「點擊連線」＋「Asia」；右欄小字 OCR 抓不到）。

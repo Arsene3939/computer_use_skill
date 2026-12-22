@@ -17,7 +17,10 @@ param(
     [int]$MaxSec = 600,
     [switch]$SkipEpilogue,
     [switch]$SkipMissions,
-    [switch]$NoLease
+    [switch]$NoLease,
+    [int]$QuestFrom = 0,        # >0: skip Story; fight Quest stages QuestFrom..QuestTo once each
+    [int]$QuestTo = 0,
+    [switch]$AutoFormation      # press quick-edit -> auto -> confirm before every sortie (event-bonus team)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -105,13 +108,14 @@ function Run-VnAndBattleUntilEventHub($rect, [string]$winEsc, [int]$stageTimeout
 
         # 0) Pyroxene / AP shortage safety guard
         if ($all -match 'AP回復|回復AP|AP不足|APが不足|青輝石.*(消費|使用|消耗|購入|購買)|購入しますか|購買.*青輝石') {
+            Invoke-Cu @('screenshot -Scale 0.5 -Jpeg -Out screenshots\ba_story_safety.jpg') | Out-Null
             Invoke-Cu @("activate -Text '$winEsc'", "key -Keys 'esc'", 'wait -Ms 500') | Out-Null
-            Log "SAFETY STOP: Pyroxene / AP refill dialog detected! Pressed Esc."
+            Log "SAFETY STOP: Pyroxene / AP refill dialog detected! Pressed Esc. OCR: $all"
             return 'OUT_OF_AP'
         }
 
         # 1) Back on Event Main Screen? (Story + Quest + Challenge tabs visible, AND no reward overlay blocking)
-        $hasEventTabs = ($all -match '\bStory\b') -and ($all -match '\bQuest\b') -and ($all -match '\bChallenge\b')
+        $hasEventTabs = ($all -match '\bStory\b') -and ($all -match '\bQuest\b') -and ($all -match '\bChallenge\b|舉辦期間|開催期間')
         $hasRewardOverlay = ($all -match '獲得獎勵|報酬獲得|報酬を獲得|TAP TO CONTINUE')
         $hasStagePopup = ($all -match '章節資訊|ステージ情報|エピソード情報|チャプター情報|任務情報|任務資訊|進入章節|ストーリー開始|任務開始|獲得期待獎勵|獲得期待報酬|獲得可能報酬')
 
@@ -177,6 +181,17 @@ function Run-VnAndBattleUntilEventHub($rect, [string]$winEsc, [int]$stageTimeout
         $deployBtn = $L | Where-Object { $_.T -match '^(出擊|出撃|任務開始|戦闘開始)$' -and $_.X -gt ($rect.L + 0.72 * $rect.W) -and $_.Y -gt ($rect.T + 0.78 * $rect.H) } | Select-Object -First 1
         if ($deployBtn) {
             $unknownStreak = 0
+            if ($AutoFormation -and -not $script:autoFormed) {
+                $qe = Pt $rect 0.9385 0.257; $au = Pt $rect 0.4875 0.824; $cf = Pt $rect 0.913 0.823
+                $o = Invoke-Cu @("activate -Text '$winEsc'", "click -X $($qe.X) -Y $($qe.Y)", "wait_for -Condition ocr -Text '可編輯部隊的學生' -Timeout 6", 'wait -Ms 500',
+                    "click -X $($au.X) -Y $($au.Y)", "wait_for -Condition ocr -Text '已自動編輯部隊' -Timeout 4", 'wait -Ms 1200',
+                    "click -X $($cf.X) -Y $($cf.Y)", "wait_for -Condition ocr -Text '部隊資訊' -Timeout 6", 'wait -Ms 1200',
+                    "screenshot -NoGrid -Scale 0.5 -Jpeg -Out screenshots\ba_quest_team_$($script:questNo).jpg")
+                if ($o -cmatch 'ERROR|TIMEOUT') { Log "ERROR: auto formation failed: $($o.Trim())"; return 'AUTOFORM_FAILED' }
+                $script:autoFormed = $true
+                Log "auto formation applied"
+                continue
+            }
             Log "battle formation ($($deployBtn.T)) -> click ($($deployBtn.X),$($deployBtn.Y))"
             Invoke-Cu @("activate -Text '$winEsc'", "click -X $($deployBtn.X) -Y $($deployBtn.Y)", 'wait -Ms 3000') | Out-Null
             continue
@@ -187,6 +202,7 @@ function Run-VnAndBattleUntilEventHub($rect, [string]$winEsc, [int]$stageTimeout
             $unknownStreak = 0
             $confirmBtn = $L | Where-Object { $_.T -match '^(確認|OK|次へ|下一步|繼續)$' -and $_.Y -gt ($rect.T + 0.72 * $rect.H) } | Select-Object -First 1
             if ($confirmBtn) {
+                if ($script:questNo) { Invoke-Cu @("screenshot -NoGrid -Scale 0.5 -Jpeg -Out screenshots\ba_quest_result_$($script:questNo).jpg") | Out-Null }
                 Log "battle result ($($confirmBtn.T)) -> click ($($confirmBtn.X),$($confirmBtn.Y))"
                 Invoke-Cu @("activate -Text '$winEsc'", "click -X $($confirmBtn.X) -Y $($confirmBtn.Y)", 'wait -Ms 1500') | Out-Null
             } else {
@@ -273,6 +289,36 @@ try {
     $rect = Get-DisplayRect
     Log "Started for window='$Window' on display='$Display' rect=($($rect.L),$($rect.T)) $($rect.W)x$($rect.H)"
 
+    if ($QuestFrom -gt 0) {
+        for ($q = $QuestFrom; $q -le $QuestTo; $q++) {
+            $script:questNo = $q; $script:autoFormed = $false
+            $tab = Pt $rect 0.84 0.153; $ps = Pt $rect 0.75 0.55
+            $amt = if ($q -le 4) { 30 } else { -30 }
+            $o = Invoke-Cu @("activate -Text '$winEsc'", "click -X $($tab.X) -Y $($tab.Y)", 'wait -Ms 1000', "scroll -X $($ps.X) -Y $($ps.Y) -Amount $amt", 'wait -Ms 1200', 'ocr')
+            $L = Get-Lines $o
+            $num = '{0:00}' -f $q
+            $ap0 = if ($o -match '"(\d+)/\d+"') { [int]$Matches[1] } else { -1 }
+            $row = $L | Where-Object { $_.T -match "^$num\b" -and $_.X -gt ($rect.L + 0.53 * $rect.W) -and $_.X -lt ($rect.L + 0.61 * $rect.W) } | Select-Object -First 1
+            $btn = if ($row) { $L | Where-Object { $_.T -eq '入場' -and [Math]::Abs($_.Y - $row.Y - 17) -lt (0.04 * $rect.H) } | Select-Object -First 1 }
+            if (-not $btn) { Log "ERROR: Quest $num entry not found"; exit 1 }
+            $o = Invoke-Cu @("click -X $($btn.X) -Y $($btn.Y)", "wait_for -Condition ocr -Text '任務開始' -Timeout 6", 'wait -Ms 500', 'ocr')
+            $L = Get-Lines $o
+            $start = $L | Where-Object { $_.T -eq '任務開始' } | Select-Object -First 1
+            $okTitle = $L | Where-Object { $_.T -match "^$num\b" -and $_.X -lt ($rect.L + 0.5 * $rect.W) }
+            if (-not $start -or -not $okTitle) { Log "ERROR: Quest $num popup mismatch"; exit 1 }
+            Log "Quest $num (AP $ap0) -> start"
+            Invoke-Cu @("click -X $($start.X) -Y $($start.Y)", 'wait -Ms 2500') | Out-Null
+            $res = Run-VnAndBattleUntilEventHub $rect $winEsc 300
+            $o = Invoke-Cu @('wait -Ms 1000', 'ocr')
+            $ap1 = if ($o -match '"(\d+)/\d+"') { [int]$Matches[1] } else { -1 }
+            Log "Quest $num result=$res AP $ap0->$ap1 autoFormed=$($script:autoFormed)"
+            if ($res -eq 'OUT_OF_AP') { exit 2 }
+            if ($res -ne 'EVENT_HUB' -or $ap1 -lt 0 -or ($ap0 - $ap1) -lt 5) { Log "ERROR: Quest $num not confirmed as cleared"; exit 1 }
+        }
+        Log "DONE! Quest $QuestFrom..$QuestTo finished"
+        exit 0
+    }
+
     # ============================================================
     # PHASE 1: Clear all Event Story tab stages
     # ============================================================
@@ -280,6 +326,7 @@ try {
     $scrolledAfterReplay = $false
     $needSelectStoryTab = $false
     $idleLoops = 0
+    $emptyStreak = 0
 
     while (((Get-Date) - $t0).TotalSeconds -lt $MaxSec) {
         Renew-IfNeeded
@@ -361,7 +408,7 @@ try {
         }
 
         # Event Main Screen
-        $hasEventTabs = ($all -match '\bStory\b') -and ($all -match '\bQuest\b') -and ($all -match '\bChallenge\b')
+        $hasEventTabs = ($all -match '\bStory\b') -and ($all -match '\bQuest\b') -and ($all -match '\bChallenge\b|舉辦期間|開催期間')
         if ($hasEventTabs) {
             $idleLoops = 0
             if ($needSelectStoryTab) {
@@ -383,16 +430,20 @@ try {
             } | Sort-Object Y)
 
             if ($enterBtns.Count -eq 0) {
-                if (-not $scrolledAfterReplay) {
-                    $scrolledAfterReplay = $true
+                # The list may still be fading in after a stage, or be scrolled away: re-poll, then look down and up
+                $emptyStreak++
+                if ($emptyStreak -le 3) { Invoke-Cu @('wait -Ms 700') | Out-Null; continue }
+                if ($emptyStreak -le 5) {
+                    $amt = if ($emptyStreak -eq 4) { -8 } else { 30 }
                     $ps = Pt $rect 0.75 0.55
-                    Log "No '入場' visible; scrolling Story list down once..."
-                    Invoke-Cu @("activate -Text '$winEsc'", "scroll -X $($ps.X) -Y $($ps.Y) -Amount -8", 'wait -Ms 700') | Out-Null
+                    Log "No '入場' visible; scrolling Story list ($amt)..."
+                    Invoke-Cu @("activate -Text '$winEsc'", "scroll -X $($ps.X) -Y $($ps.Y) -Amount $amt", 'wait -Ms 1000') | Out-Null
                     continue
                 }
                 Log "No unlocked '入場' found -> Story tab complete!"
                 break
             }
+            $emptyStreak = 0
 
             $targetBtn = $enterBtns[$enterBtns.Count - 1]
             Log "Clicking bottom-most '入場' ($($enterBtns.Count) visible) at ($($targetBtn.X),$($targetBtn.Y))"
@@ -463,7 +514,7 @@ try {
             $epOcr = Invoke-Cu @('ocr')
             $epL = Get-Lines $epOcr
             $epAll = ($epL | ForEach-Object { $_.T }) -join ' | '
-            $stillHub = ($epAll -match '\bStory\b') -and ($epAll -match '\bQuest\b') -and ($epAll -match '\bChallenge\b')
+            $stillHub = ($epAll -match '\bStory\b') -and ($epAll -match '\bQuest\b') -and ($epAll -match '\bChallenge\b|舉辦期間|開催期間')
 
             if ($stillHub) {
                 Log "Epilogue did not open (probably locked or not yet available)."
