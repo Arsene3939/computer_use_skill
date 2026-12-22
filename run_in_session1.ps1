@@ -167,12 +167,12 @@ if (Test-Path -LiteralPath $cfgLoader) {
   } catch {}
 }
 # One-line restart command the user can paste into cmd.exe or PowerShell (-ExecutionPolicy Bypass: not blocked
-# by execution policy / Mark-of-the-Web). Works non-elevated once the elevated scheduled task exists.
+# by execution policy / Mark-of-the-Web). Always have the user run it elevated: a non-elevated shell may fail to stop a hung daemon.
 function Get-DaemonRestartCommand {
   return "powershell -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $dir 'run_in_session1.ps1')`" -Daemon restart"
 }
 function Format-DaemonOutdatedMessage([string]$pidText, [string]$changedText) {
-  return "ERROR: DAEMON_OUTDATED: running daemon (pid=$pidText) is older than disk files ($changedText). Stop and ask the user to run this in cmd.exe: $(Get-DaemonRestartCommand)"
+  return "ERROR: DAEMON_OUTDATED: running daemon (pid=$pidText) is older than disk files ($changedText). Stop and ask the user to run this in an administrator cmd.exe: $(Get-DaemonRestartCommand)"
 }
 function Get-DaemonOutdatedMessage {
   if (-not (Test-DaemonAlive)) { return $null }

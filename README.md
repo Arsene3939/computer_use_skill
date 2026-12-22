@@ -145,7 +145,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 -Daemo
 powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 -Daemon check
 powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 screen_size
 
-# 其他管理指令（重啟需管理員權限或已註冊的提權排程任務；日誌位於 state\daemon.log）
+# 其他管理指令（重啟一律用系統管理員權限；日誌位於 state\daemon.log）
 powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 -Daemon stop
 powershell -NoProfile -ExecutionPolicy Bypass -File .\run_in_session1.ps1 -Daemon restart
 ```
@@ -159,7 +159,7 @@ git pull
 ```
 
 - **只改了 `SKILL.md`、`apps/`、`computer_use.ps1`**：立刻生效，無需重啟。
-- **改了 `cu_daemon.ps1` 或 `cu_native.cs`**：daemon 啟動時會將兩檔的 SHA-256 指紋寫入 `state\daemon_fingerprint.json`，之後每次呼叫（或執行 `-Daemon check`）會自動比對。若偵測到版本不符會立即回傳 `ERROR: DAEMON_OUTDATED`（exit code `3`）並阻擋執行，**必須先重啟 daemon 才會恢復**。錯誤訊息結尾會附上已填好本 repo 絕對路徑的指令，直接貼到 `cmd.exe`（或 PowerShell）即可（`-ExecutionPolicy Bypass` 不受執行原則／下載檔標記阻擋；提權排程任務已存在時一般權限即可，首次安裝或重啟失敗時才需管理員）：
+- **改了 `cu_daemon.ps1` 或 `cu_native.cs`**：daemon 啟動時會將兩檔的 SHA-256 指紋寫入 `state\daemon_fingerprint.json`，之後每次呼叫（或執行 `-Daemon check`）會自動比對。若偵測到版本不符會立即回傳 `ERROR: DAEMON_OUTDATED`（exit code `3`）並阻擋執行，**必須先重啟 daemon 才會恢復**。錯誤訊息結尾會附上已填好本 repo 絕對路徑的指令，請**以系統管理員身分**開啟 `cmd.exe`（或 PowerShell）貼上執行（`-ExecutionPolicy Bypass` 不受執行原則／下載檔標記阻擋；一般權限可能停不掉卡住的提權 daemon，因此一律用管理員）：
   ```bat
   powershell -NoProfile -ExecutionPolicy Bypass -File "<repo>\run_in_session1.ps1" -Daemon restart
   ```
