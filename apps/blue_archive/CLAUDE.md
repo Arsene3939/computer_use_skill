@@ -27,7 +27,10 @@
 - 關閉：`alt+f4` 會跳「ゲームを終了しますか?」→ 點 `OK`（或 Enter）即結束行程。
 
 ## PC 繁體中文版日常任務流程（2560×1440 參考）
-- **視窗聚焦與隔離（待補實測）**：本版流程自大廳起錄，**啟動器／登入標題頁、實際行程名／視窗標題與 `alt+f4` 關閉行為尚未實測**。送出鍵鼠前務必先用 `windows` 確認當下視窗標題，並依 `..\..\SKILL.md` 與 `..\..\AGENTS.md` 執行 `__lease` → `activate -Text "<實查視窗標題>"` → 操作 → `__release`；收尾方式依 `..\..\local\preference.md`。
+- **視窗標題與進程**：台服／國際服 PC 版進程為 `BlueArchive`、視窗標題為 `Blue Archive`（含空格，`alt+f4` 彈出「是否結束?」→ `Space`／點「確認」關閉）；日服 PC 版進程亦為 `BlueArchive`、視窗標題為 `BlueArchive`（無空格，`alt+f4` 彈出「ゲームを終了しますか?」→ `Enter`／點 `OK` 關閉）。可用精確標題區分並用 `activate -Display <n> -Text "<標題>"` 移至目標螢幕。
+- **活動劇情自動跳過腳本（台／日服通用）**：`apps\blue_archive\skip_event_story.ps1`
+  - 用法：`powershell -ExecutionPolicy Bypass -File .\apps\blue_archive\skip_event_story.ps1 -Window "Blue Archive" -Display 1`（日服 `-Window "BlueArchive"`）。
+  - 功能：自動辨識目標螢幕解析度與位置、從活動 `Story` 分頁依序點擊最下方已解鎖 `入場`、檢查 `首次`/`初回` 標記（防重複進關浪費體力）、點選 `進入章節`/`任務開始`、自動點擊右上 `MENU` → `»`（SKIP）→ `Space` 跳過劇情、自動通過劇情戰鬥（`出撃`/`出擊` → `Battle Complete`/`VICTORY` → `OK`/`確認`）與獎勵彈窗，並自動檢查「後日談」與活動「任務／ミッション」一鍵領獎；內建防誤花青輝石保護（遇到 AP 不足／回復彈窗即按 `Esc` 並以 exit code `2` 安全停止）、Display Lease 與緊急中止檢查。
 - **座標基準**：下文座標僅供主螢幕 `(0, 0)` 原點、16:9 全螢幕／無邊框 **2560×1440** 參考（同條件 1920×1080 可按 `0.75` 等比例換算；視窗化或副螢幕會有偏移，實際仍以 `screen_size` 與 OCR 為主）。
 
 ### 快捷鍵與通用防坑（必讀）
