@@ -44,15 +44,53 @@ Write-Heartbeat 'startup' 'running'
 if (-not $AgentId) { $AgentId = 'nte_farm_' + $PID }
 $script:LeaseCfg = Get-CULeaseConfig $script:RepoRoot
 $script:LeaseHeld = $false
+$script:InputLockHeld = $false
+$script:InputLockTtlSec = 90
 
-function Invoke-LeaseRenew {
-  if (-not $script:LeaseHeld) { return }
+function Enter-RewardInputLock {
+  if ($script:InputLockHeld) { return }
   try {
-    Renew-CUScriptSession $runner $AgentId $Display $script:LeaseCfg.TtlSec $script:LeaseCfg.RenewIntervalSec
+    $ok = Enter-CUInputLock $runner $AgentId $script:RepoRoot $script:InputLockTtlSec
+    if ($ok) {
+      $script:InputLockHeld = $true
+      Write-Host "  [lock] acquired global input lock for reward claim (ttl=$($script:InputLockTtlSec)s)"
+    } else {
+      Write-Host "  [lock] warning: could not acquire global input lock; continuing reward claim without exclusive input lock"
+    }
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
     if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 10 'DAEMON_OUTDATED' }
-    if ($_.Exception.Message -like '*DISPLAY_LEASE_CONFLICT*') { $script:LeaseHeld = $false; Exit-Script 11 'DISPLAY_LEASE_LOST' }
+    Write-Host "  [lock] warning: input lock error ($($_.Exception.Message)); continuing reward claim"
+  }
+}
+
+function Exit-RewardInputLock {
+  if (-not $script:InputLockHeld) { return }
+  $script:InputLockHeld = $false
+  Exit-CUInputLock $runner $AgentId
+}
+
+function Invoke-LeaseRenew {
+  if ($script:LeaseHeld) {
+    try {
+      Renew-CUScriptSession $runner $AgentId $Display $script:LeaseCfg.TtlSec $script:LeaseCfg.RenewIntervalSec
+    } catch {
+      if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
+      if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 10 'DAEMON_OUTDATED' }
+      if ($_.Exception.Message -like '*DISPLAY_LEASE_CONFLICT*') { $script:LeaseHeld = $false; Exit-Script 11 'DISPLAY_LEASE_LOST' }
+    }
+  }
+  if ($script:InputLockHeld) {
+    try {
+      $ok = Renew-CUInputLock $runner $AgentId $script:InputLockTtlSec $script:LeaseCfg.RenewIntervalSec
+      if (-not $ok) {
+        $script:InputLockHeld = $false
+        Write-Host "  [lock] warning: global input lock renewal failed; continuing reward claim without exclusive input lock"
+      }
+    } catch {
+      if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
+      if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 10 'DAEMON_OUTDATED' }
+    }
   }
 }
 
@@ -79,6 +117,7 @@ function Exit-Script([int]$code, [string]$status) {
   $st = if ($code -eq 0) { 'done' } elseif ($code -eq 9) { 'aborted' } else { 'error' }
   Write-Heartbeat 'exit' $st "code=$code $status"
   if ($code -notin @(0, 3, 9, 10, 11) -and $script:LeaseHeld) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
+  Exit-RewardInputLock
   if ($script:LeaseHeld) {
     $script:LeaseHeld = $false
     Exit-CUScriptSession $runner $AgentId $Display
@@ -444,41 +483,49 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
   # 打滿 MaxCombatChunks 仍沒看到結束證據 → 不去找寶箱（避免戰鬥中亂跑），交給人工判斷
   if (-not $skipCombat -and -not $combatEnded) { Exit-Script 8 "COMBAT_UNCONFIRMED (round $round, $MaxCombatChunks chunks)" }
 
-  $found = Find-And-Open-Reward
-  if (-not $found) { Exit-Script 2 "REWARD_NOT_FOUND (round $round)" }
-  if ($OpenOnly) { Exit-Script 0 'OPENED (OpenOnly, not claimed)' }
+  # 通關後有約 2–3 分領獎時限：在「找寶箱 → 領完獎並確認剩餘體力」期間持有全域 Input Lock（__lock），
+  # 避免跨螢幕併行的其他 agent 插隊搶走滑鼠鍵盤與前景焦點；領完或異常退出時立即釋放。
+  $rem = -1
+  try {
+    Enter-RewardInputLock
+    $found = Find-And-Open-Reward
+    if (-not $found) { Exit-Script 2 "REWARD_NOT_FOUND (round $round)" }
+    if ($OpenOnly) { Exit-Script 0 'OPENED (OpenOnly, not claimed)' }
 
-  # Prefer Double Claim (80 stamina) at (1264, 700), fallback to Single Claim (40) at (780, 700)
-  # 體力 40–79 時按雙倍會跳「請選擇補充方式」(備用本性像素補充) → 已知體力不足 80 直接按單倍；
-  # 未知時若跳出補充窗，按「取消」(650,922) 回領獎窗再按單倍（絕不按「使用」）。
-  $remRect = RectStr 1050 800 400 120
-  $suppRect = RectStr 300 100 1400 200
-  $singleX = $script:Scr.L + 780; $doubleX = $script:Scr.L + 1264; $claimY = $script:Scr.T + 700
-  $cancelX = $script:Scr.L + 650; $cancelY = $script:Scr.T + 922
-  if ($script:LastStamina -ge 0 -and $script:LastStamina -lt 80) {
-    $claimOut = Invoke-CU @("click -X $singleX -Y $claimY", "wait -Ms 1500", "ocr -Rect '$remRect'")
-  } else {
-    $claimOut = Invoke-CU @("click -X $doubleX -Y $claimY", "wait -Ms 1500", "ocr -Rect '$remRect'")
-    if ($claimOut -notmatch '(\d+)\s*/\s*240') {
-      $chk = Invoke-CU @("ocr -Rect '$suppRect'")
-      if ($chk -match '補\s*充\s*方\s*式') {
-        $claimOut = Invoke-CU @("click -X $cancelX -Y $cancelY", "wait -Ms 1200", "click -X $singleX -Y $claimY", "wait -Ms 1500", "ocr -Rect '$remRect'")
+    # Prefer Double Claim (80 stamina) at (1264, 700), fallback to Single Claim (40) at (780, 700)
+    # 體力 40–79 時按雙倍會跳「請選擇補充方式」(備用本性像素補充) → 已知體力不足 80 直接按單倍；
+    # 未知時若跳出補充窗，按「取消」(650,922) 回領獎窗再按單倍（絕不按「使用」）。
+    $remRect = RectStr 1050 800 400 120
+    $suppRect = RectStr 300 100 1400 200
+    $singleX = $script:Scr.L + 780; $doubleX = $script:Scr.L + 1264; $claimY = $script:Scr.T + 700
+    $cancelX = $script:Scr.L + 650; $cancelY = $script:Scr.T + 922
+    if ($script:LastStamina -ge 0 -and $script:LastStamina -lt 80) {
+      $claimOut = Invoke-CU @("click -X $singleX -Y $claimY", "wait -Ms 1500", "ocr -Rect '$remRect'")
+    } else {
+      $claimOut = Invoke-CU @("click -X $doubleX -Y $claimY", "wait -Ms 1500", "ocr -Rect '$remRect'")
+      if ($claimOut -notmatch '(\d+)\s*/\s*240') {
+        $chk = Invoke-CU @("ocr -Rect '$suppRect'")
+        if ($chk -match '補\s*充\s*方\s*式') {
+          $claimOut = Invoke-CU @("click -X $cancelX -Y $cancelY", "wait -Ms 1200", "click -X $singleX -Y $claimY", "wait -Ms 1500", "ocr -Rect '$remRect'")
+        }
       }
     }
-  }
-  if ($claimOut -match '領\s*取\s*獎\s*勵') {
-    $claimOut = Invoke-CU @("click -X $singleX -Y $claimY", "wait -Ms 1500", "ocr -Rect '$remRect'")
-  }
+    if ($claimOut -match '領\s*取\s*獎\s*勵') {
+      $claimOut = Invoke-CU @("click -X $singleX -Y $claimY", "wait -Ms 1500", "ocr -Rect '$remRect'")
+    }
 
-  $rem = -1
-  if ($claimOut -match '(\d+)\s*/\s*240') { $rem = [int]$Matches[1] }
-  if ($rem -lt 0) {
-    # 讀不到剩餘體力 = 無法確認是否領到／是否在結算頁 → 再讀一次，仍不行就停，不盲目按再次挑戰
-    $again = Invoke-CU @("wait -Ms 1500", "ocr -Rect '$remRect'")
-    if ($again -match '(\d+)\s*/\s*240') { $rem = [int]$Matches[1] } else { Exit-Script 7 "CLAIM_UNVERIFIED (round $round)" }
+    $rem = -1
+    if ($claimOut -match '(\d+)\s*/\s*240') { $rem = [int]$Matches[1] }
+    if ($rem -lt 0) {
+      # 讀不到剩餘體力 = 無法確認是否領到／是否在結算頁 → 再讀一次，仍不行就停，不盲目按再次挑戰
+      $again = Invoke-CU @("wait -Ms 1500", "ocr -Rect '$remRect'")
+      if ($again -match '(\d+)\s*/\s*240') { $rem = [int]$Matches[1] } else { Exit-Script 7 "CLAIM_UNVERIFIED (round $round)" }
+    }
+    Write-Host "  Claimed! Remaining stamina: $rem / 240"
+    $script:LastStamina = $rem
+  } finally {
+    Exit-RewardInputLock
   }
-  Write-Host "  Claimed! Remaining stamina: $rem / 240"
-  $script:LastStamina = $rem
 
   if ($rem -lt 40 -or $round -eq $MaxRounds) {
     Write-Host "  Done ($rem stamina left). Exiting domain..."
@@ -490,6 +537,7 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
 }
 Exit-Script 0 "DONE (MaxRounds $MaxRounds reached)"
 } finally {
+  Exit-RewardInputLock
   if ($script:LeaseHeld) {
     $script:LeaseHeld = $false
     Exit-CUScriptSession $runner $AgentId $Display
