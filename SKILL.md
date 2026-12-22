@@ -26,20 +26,22 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
 - Mark phases as you go: `task_timer.ps1 -Phase "<name>"` (ends the previous phase).
 - When the task ends (done, aborted or blocked), run `task_timer.ps1 -End` and include its output in the
   final reply: **time per phase + total**, and **subscription usage consumed: 5h and weekly % (start -> end)**.
-- Usage comes from `state\usage.json`, written by `statusline_usage.ps1` set as Claude Code's `statusLine`
-  (it only updates when the status line refreshes, so it trails by a turn). Not available (API-key auth,
-  no status line) -> report usage as N/A and say why; never guess the numbers.
+- Usage is queried live by `task_timer.ps1` on `-Start`/`-End`/`-Report` and cached in `state\usage.json`.
+  Not available (API-key auth, query failed) -> report usage as N/A and say why; never guess the numbers.
 - **Other agents (Codex, Gemini, ...)**: the first time you read this rule, if your agent has no entry in the
   list below, design your own way to read your plan's usage (e.g. a CLI/status command, a local log or
   cache file, a status-line hook), make it write the same `state\usage.json` shape
   (`{ts, five_hour:{used_percentage,resets_at}, seven_day:{...}}`, mapping your windows to the closest ones),
   test it, then add your entry below. If no reliable source exists, add an entry saying so (usage = N/A).
-  - Claude Code: `statusline_usage.ps1` as `statusLine` in `~/.claude/settings.json`.
-  - Antigravity (`agy`): `agy_usage.ps1` queries `agy usage --json` and writes `state\usage.json` (auto-called by `task_timer.ps1` on `-Start`/`-End`/`-Report` whenever `ANTIGRAVITY_*` env vars are present; converts `remaining_fraction` to `used_percentage`, auto-selects the active model group from `settings.json`, and records all groups so cross-group consumption is reported too; override with `-Source agy|file` or `-Group <name>`).
+  - Claude Code: `claude_usage.ps1` parses `claude -p "/usage"` (no tokens used, ~5 s; whole percents), auto-called
+    when `CLAUDECODE` is set. Works in every session type. `statusline_usage.ps1` as `statusLine` in
+    `~/.claude/settings.json` is optional: it also refreshes the cache, but only in the interactive terminal UI,
+    never in `claude -p` / SDK / web-UI sessions.
+  - Antigravity (`agy`): `agy_usage.ps1` queries `agy usage --json` and writes `state\usage.json` (auto-called by `task_timer.ps1` on `-Start`/`-End`/`-Report` whenever `ANTIGRAVITY_*` env vars are present; converts `remaining_fraction` to `used_percentage`, auto-selects the active model group from `settings.json`, and records all groups so cross-group consumption is reported too; override with `-Source agy|claude|file` or `-Group <name>`).
 - **Usage cap** ("stop at N% of 5h"): `usage_guard.ps1 -Limit N` prints `5h/week %, snapshot age, reset time`;
-  exit 3 = at/over limit, 2 = no data. Call it at the start of every turn/wake-up and from long-running
-  drivers before each unit of work. The Claude Code snapshot refreshes on every model response, so it is
-  fresh whenever quota is actually being consumed (idle scripts don't consume it).
+  exit 3 = at/over limit, 2 = no data or stale (usage unknown: the cap is NOT being enforced, so tell the user).
+  Call it at the start of every turn/wake-up and from long-running drivers before each unit of work.
+  It re-queries live when the snapshot is older than 60 s, and rejects one still older than 5 min.
 
 ## Fast loop
 - **Batch** several steps in one call (stops at the first error, prints ms per step):
@@ -139,6 +141,6 @@ and record the change here in the actions table. `cu_daemon.ps1` and `cu_native.
 
 ## Files
 `computer_use.ps1`, `cu_native.cs`, `run_in_session1.ps1` (client), `cu_daemon.ps1` (Session-1 server),
-`task_timer.ps1` + `statusline_usage.ps1` + `agy_usage.ps1` (wrap-up report),
+`task_timer.ps1` + `claude_usage.ps1` + `statusline_usage.ps1` + `agy_usage.ps1` + `usage_guard.ps1` (usage / wrap-up report),
 `config.json` + `cu_config.ps1` (default settings, overridden by gitignored `local\config.json`), `apps\` (app-specific guides & scripts), `local\preference.md` (gitignored personal preferences),
 `bin\`, `state\`, `screenshots\`, `tests\`.

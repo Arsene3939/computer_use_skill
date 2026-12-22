@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Automated tests for agy_usage.ps1 and task_timer.ps1 (AGY live quota, Claude Code compatibility,
+  Automated tests for agy_usage.ps1, claude_usage.ps1, usage_guard.ps1 and task_timer.ps1 (AGY live quota, Claude Code compatibility,
   multi-group delta detection, window reset vs jitter, and N/A fallback).
 #>
 $ErrorActionPreference = 'Stop'
@@ -113,13 +113,61 @@ try {
     New-Item -ItemType Directory -Force -Path $dirIso | Out-Null
     Copy-Item -LiteralPath $uFile -Destination (Join-Path $dirIso 'usage.json')
     $prevClaude = $env:CLAUDECODE
+    $prevExe = $env:CU_CLAUDE_EXE
+    # fake claude CLI: prints fake.json, or fails when it does not exist
+    $fake = Join-Path $tmpRoot 'fake_claude.cmd'
+    $fakeJson = Join-Path $tmpRoot 'fake.json'
+    [IO.File]::WriteAllText($fake, "@if not exist `"%~dp0fake.json`" exit /b 1`r`n@type `"%~dp0fake.json`"`r`n", $utf8)
+    function Set-FakeUsage([string]$text) {
+        [IO.File]::WriteAllText($fakeJson, (@{ result = $text } | ConvertTo-Json -Compress), $utf8)
+    }
+    $guard = Join-Path $root 'usage_guard.ps1'
+    $inv = [Globalization.CultureInfo]::InvariantCulture
     try {
         $env:CLAUDECODE = '1'
+        $env:CU_CLAUDE_EXE = $fake
         & $timerScript -Start 'claude iso' -StateDir $dirIso | Out-Null
         $isoOut = (& $timerScript -End -StateDir $dirIso) -join "`n"
         Assert ($isoOut -match '5h\s+N/A') 'CLAUDECODE ignores AGY-sourced usage.json in auto mode'
+
+        # 8. Live query failed + old statusline snapshot -> N/A instead of a fake "+0 pts"
+        $dirStale = Join-Path $tmpRoot 'claude_stale'
+        New-Item -ItemType Directory -Force -Path $dirStale | Out-Null
+        $staleFile = Join-Path $dirStale 'usage.json'
+        [IO.File]::WriteAllText($staleFile, '{"ts":"2026-12-16T20:00:00+08:00","five_hour":{"used_percentage":7,"resets_at":1797442167},"seven_day":{"used_percentage":62,"resets_at":1797769094}}', $utf8)
+        & $timerScript -Start 'stale' -StateDir $dirStale | Out-Null
+        $sOut = (& $timerScript -End -StateDir $dirStale) -join "`n"
+        Assert ($sOut -match '5h\s+N/A') 'Stale snapshot is reported as N/A'
+        $gOut = & $guard -StateDir $dirStale
+        Assert ($LASTEXITCODE -eq 2 -and $gOut -match 'stale') "usage_guard rejects stale snapshot ($gOut)"
+
+        # 9. claude /usage parsing, live delta and guard limit
+        $r5 = (Get-Date).AddHours(2); $r7 = (Get-Date).AddDays(3).Date.AddHours(19)
+        $line = "Current session: {0}% used - 2h of 5h - resets $($r5.ToString('MMM d, h:mmtt', $inv).ToLower()) (Asia/Taipei)`nCurrent week (all models): {1}% used - resets $($r7.ToString('MMM d, htt', $inv).ToLower()) (Asia/Taipei)"
+        Set-FakeUsage ($line -f 20, 64)
+        & $timerScript -Start 'live claude' -StateDir $dirStale | Out-Null
+        $cu = Get-Content -Raw $staleFile | ConvertFrom-Json
+        Assert ([Math]::Abs($cu.five_hour.resets_at - ([DateTimeOffset]$r5).ToUnixTimeSeconds()) -le 60) 'claude_usage parses "MMM d, h:mmtt" reset'
+        Assert ($cu.seven_day.resets_at -eq ([DateTimeOffset]$r7).ToUnixTimeSeconds()) 'claude_usage parses "MMM d, htt" reset'
+        Set-FakeUsage ($line -f 96, 70)
+        $lOut = (& $timerScript -End -StateDir $dirStale) -join "`n"
+        Assert ($lOut -match '20% ->\s+96% \(\+76 pts\)') 'Claude live 5h delta'
+        Assert ($lOut -match '64% ->\s+70% \(\+6 pts\)') 'Claude live weekly delta'
+        Assert ($lOut -match 'live via claude /usage') 'Claude live footnote'
+        & $guard -StateDir $dirStale -Quiet
+        Assert ($LASTEXITCODE -eq 3) 'usage_guard exits 3 at/over limit'
+
+        # 10. No active window (no reset time), and output without percentages
+        Set-FakeUsage "Current session: 0% used`nCurrent week (all models): 64% used"
+        $nOut = & $guard -StateDir $dirStale -RefreshSec -1
+        Assert ($LASTEXITCODE -eq 0 -and $nOut -match '5h 0%') "usage_guard accepts a window without reset time ($nOut)"
+        Set-FakeUsage 'You are using an API key'
+        $threw = $false
+        try { & (Join-Path $root 'claude_usage.ps1') -OutFile $staleFile -Quiet } catch { $threw = $true }
+        Assert $threw 'claude_usage throws when no percentages are returned'
     } finally {
         if ($null -eq $prevClaude) { Remove-Item Env:CLAUDECODE -ErrorAction SilentlyContinue } else { $env:CLAUDECODE = $prevClaude }
+        if ($null -eq $prevExe) { Remove-Item Env:CU_CLAUDE_EXE -ErrorAction SilentlyContinue } else { $env:CU_CLAUDE_EXE = $prevExe }
     }
 } finally {
     Remove-Item -Recurse -Force -LiteralPath $tmpRoot -ErrorAction SilentlyContinue

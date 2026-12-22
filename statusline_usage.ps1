@@ -3,6 +3,7 @@
 # (task_timer.ps1), and prints a short status line.
 # settings.json: "statusLine": {"type":"command","command":"powershell -NoProfile -ExecutionPolicy Bypass -File <repo-path>/statusline_usage.ps1 -Mirror <extra-state-dir>"}
 # -Mirror: extra state dirs (comma/semicolon separated) that also get a copy of usage.json
+# Only runs in the interactive terminal UI; `claude -p` / SDK sessions are covered by claude_usage.ps1.
 # rate_limits is only sent for claude.ai Pro/Max subscribers, after the first API response of a session.
 param([string]$Mirror)
 $ErrorActionPreference = 'SilentlyContinue'
