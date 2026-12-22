@@ -16,6 +16,7 @@ computer_use_skill/
 ├─ cu_config.ps1            # 設定讀取與覆寫合併（config.json + local\config.json）
 ├─ task_timer.ps1           # 任務計時與用量報告腳本
 ├─ statusline_usage.ps1     # Claude Code statusLine 用量快取腳本
+├─ claude_usage.ps1         # Claude Code 即時用量查詢（claude -p "/usage"，非互動 session 也可用）
 ├─ agy_usage.ps1            # Antigravity (agy) 用量快取腳本
 ├─ install.ps1              # 一鍵建立各 Agent skill Junction 並初始化 local\preference.md
 ├─ preference.example.md    # 個人偏好範本

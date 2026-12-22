@@ -61,6 +61,7 @@ function Get-HsrWindowTitle {
 function Test-Usage {
     $g = & (Join-Path $root 'usage_guard.ps1') -Limit 95
     if ($LASTEXITCODE -eq 3) { Write-Output "USAGE_LIMIT $g"; exit 8 }
+    if ($LASTEXITCODE -eq 2) { Write-Host "USAGE_UNKNOWN (95% cap not enforced) $g" }
 }
 function Invoke-Shift {
     Test-Usage

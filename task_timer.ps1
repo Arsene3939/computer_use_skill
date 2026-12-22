@@ -6,14 +6,16 @@
 # Usage sources:
 #   - Antigravity CLI (agy): auto-detected via ANTIGRAVITY_* env vars; queries agy_usage.ps1 live on
 #     -Start / -End / -Report and writes state\usage.json.
-#   - Claude Code / other agents: reads state\usage.json (e.g. written by statusline_usage.ps1).
-#   - Use -Source agy|file to override auto-detection, -Group <name> to pin an AGY model group.
+#   - Claude Code: auto-detected via CLAUDECODE; queries claude_usage.ps1 live on -Start / -End / -Report.
+#     If that fails, a state\usage.json younger than 5 min is used; anything older is reported as N/A.
+#   - Other agents: reads state\usage.json as is.
+#   - Use -Source agy|claude|file to override auto-detection, -Group <name> to pin an AGY model group.
 param(
     [string]$Start,
     [string]$Phase,
     [switch]$End,
     [switch]$Report,
-    [ValidateSet('auto', 'agy', 'file')]
+    [ValidateSet('auto', 'agy', 'claude', 'file')]
     [string]$Source = 'auto',
     [string]$Group,
     [string]$StateDir
@@ -26,10 +28,12 @@ if (-not (Test-Path -LiteralPath $stateDir)) { New-Item -ItemType Directory -Pat
 
 function Test-UseAgy {
     if ($Source -eq 'agy') { return $true }
-    if ($Source -eq 'file') { return $false }
+    if ($Source -ne 'auto') { return $false }
     if ($env:CLAUDECODE) { return $false }
     return [bool]($env:ANTIGRAVITY_AGENT -or $env:ANTIGRAVITY_CONVERSATION_ID -or $env:ANTIGRAVITY_LS_ADDRESS)
 }
+
+function Test-UseClaude { $Source -eq 'claude' -or ($Source -eq 'auto' -and [bool]$env:CLAUDECODE) }
 
 function Get-Usage {
     if (Test-UseAgy) {
@@ -46,11 +50,21 @@ function Get-Usage {
         }
         return $null
     }
+    $live = Test-UseClaude
+    if ($live) {
+        try {
+            return (& (Join-Path $PSScriptRoot 'claude_usage.ps1') -OutFile $usageFile -PassThru | ConvertFrom-Json)
+        } catch {
+            Write-Warning ("claude_usage failed: {0}" -f $_.Exception.Message)
+        }
+    }
     if (Test-Path -LiteralPath $usageFile) {
         try {
             $u = Get-Content -Raw -Encoding UTF8 -LiteralPath $usageFile | ConvertFrom-Json
-            if ($Source -eq 'auto' -and $env:CLAUDECODE -and $u -and $u.PSObject.Properties['source'] -and $u.source -eq 'agy') {
-                return $null
+            if ($live) {
+                # fallback only: never report another agent's plan or an outdated snapshot
+                if ($u.PSObject.Properties['source'] -and $u.source -ne 'claude') { return $null }
+                if (([DateTimeOffset]::Now - [DateTimeOffset]::Parse([string]$u.ts)).TotalSeconds -gt 300) { return $null }
             }
             return $u
         } catch {}
@@ -189,6 +203,8 @@ function Show-Report($r) {
     if ($u1 -and $u1.PSObject.Properties['ts'] -and $u1.ts) {
         if ($src -eq 'agy') {
             '  (usage snapshot at {0:HH:mm:ss}; live via agy usage)' -f [DateTime]$u1.ts
+        } elseif ($src -eq 'claude') {
+            '  (usage snapshot at {0:HH:mm:ss}; live via claude /usage)' -f [DateTime]$u1.ts
         } else {
             '  (usage snapshot at {0:HH:mm:ss}; reflects the statusline''s last refresh)' -f [DateTime]$u1.ts
         }
@@ -225,4 +241,4 @@ elseif ($End) {
     Show-Report $r
 }
 elseif ($Report) { Show-Report (Load-Run) }
-else { 'usage: task_timer.ps1 -Start <task> | -Phase <name> | -End | -Report [-Source auto|agy|file] [-Group <name>]' }
+else { 'usage: task_timer.ps1 -Start <task> | -Phase <name> | -End | -Report [-Source auto|agy|claude|file] [-Group <name>]' }
