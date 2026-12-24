@@ -182,7 +182,7 @@ function Do-Tower([int]$i) {
   # the tower scene loads slowly (10-15 s), wait for its bottom bar
   if (-not (Open-Page $i @(1142, 810) $towerPat 40 $barRect 2)) { return }
   Start-Sleep -Milliseconds 1500
-  $gift = (SS-Ocr $i) | Where-Object { $_.Norm -match '贈り物|饋贈|受取|領取' -and $_.Y -lt 760 } | Select-Object -First 1
+  $gift = (SS-Ocr $i) | Where-Object { $_.Norm -match '贈り物|饋贈|受取|領取' -and $_.Y -gt 550 -and $_.Y -lt 760 -and $_.X -gt 550 -and $_.X -lt 1050 } | Select-Object -First 1
   if ($gift) { SS-Log "  gift: $($gift.Norm)"; SS-Tap $i $gift.X $gift.Y }
   else { SS-Log '  no gift text -> tap usual gift spot'; SS-Tap $i 796 645 }
   Start-Sleep -Milliseconds 1500

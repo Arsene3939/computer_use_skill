@@ -19,7 +19,9 @@ while (($Instances | Where-Object { -not $st[$_].Done }).Count -and ((Get-Date) 
     $friend = SS-Find $o 'フレンドに追加|フレンド申請しますか|新增這位|加為好友|是否新增'
     $end = SS-Find $o '戦闘終了|戰鬥完成|タップして|點選空白|獲得アイテム|獲得道具'
     $start = $o | Where-Object { $_.Y -gt 780 -and $_.X -gt 1300 -and $_.Norm -match '戦闘開始|出戰' } | Select-Object -First 1
-    if ($friend) { SS-Log "[$tag] friend prompt -> cancel"; SS-Tap $i 624 664; $s.Idle = 0 }
+    $sweepAsk = SS-Find $o '捕物ライセンス.*掃討|許可證可直接完成'
+    if ($sweepAsk) { $s.Battles++; SS-Log "[$tag] sweep confirm #$($s.Battles)"; SS-Tap $i 770 538; Start-Sleep -Milliseconds 400; SS-Tap $i 977 634; $s.LastJoin = [datetime]::MinValue; $s.Idle = 0 }
+    elseif ($friend) { SS-Log "[$tag] friend prompt -> cancel"; SS-Tap $i 624 664; $s.Idle = 0 }
     elseif ($end) { SS-Log "[$tag] result: $($end.Norm) -> tap"; SS-Tap $i 800 800; $s.Idle = 0 }
     elseif ($start) { $s.Battles++; SS-Log "[$tag] start battle #$($s.Battles)"; SS-Tap $i $start.X $start.Y; $s.Idle = 0 }
     elseif ($title) {
@@ -29,7 +31,8 @@ while (($Instances | Where-Object { -not $st[$_].Done }).Count -and ((Get-Date) 
       if (((Get-Date) - $s.LastJoin).TotalSeconds -lt 6) { continue }  # give the join a moment
       if ($s.LastJoin -ne [datetime]::MinValue -and ((Get-Date) - $s.LastJoin).TotalSeconds -lt 20) { $s.Row = ($s.Row + 1) % $rows.Count; SS-Log "[$tag] join did not enter -> next row $($s.Row)" }
       SS-Log "[$tag] list (tickets=$n) -> row $($s.Row) + join"
-      SS-Tap $i 450 $rows[$s.Row]; Start-Sleep -Milliseconds 500; SS-Tap $i 1252 773
+      SS-Tap $i 450 $rows[$s.Row]; Start-Sleep -Milliseconds 500; $sweep = $o | Where-Object { $_.Y -gt 740 -and $_.Y -lt 800 -and $_.X -gt 1000 -and $_.X -lt 1260 -and $_.Norm -match '掃討|快速戰鬥' } | Select-Object -First 1
+      if ($sweep -and $s.Row -eq 0) { SS-Tap $i $sweep.X $sweep.Y } else { SS-Tap $i 1376 773 }   # 2.3.0 UI: sweep button left, join button right
       $s.LastJoin = Get-Date
     }
     else {
