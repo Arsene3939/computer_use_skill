@@ -49,6 +49,7 @@ description: Control the local Windows desktop - snapshot the UI (screenshot + U
 - Prefer **text over images**: `ocr` / `click_text` / `wait_for -Condition ocr` instead of screenshot + guess.
 - Wait on **events, not sleeps**: `wait_for ...`, `wait_change`, `wait_stable`, `wait_pixel`.
 - **Isolate screenshot-heavy phases in subagents**: delegate multi-step segments so screenshots stay in the subagent's context and only a brief text state/result returns.
+  - **Headless `claude -p` hosts (e.g. a web UI that runs each turn as `claude -p --resume`)**: after the managing agent ends its turn, still-running background subagents are stopped after **600 s** (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`, default 600000; `0` = wait forever) and later notifications say they "didn't finish before the previous session ended". Either keep the turn alive until they finish (run them in the foreground, or poll `ListAgents` between short sleeps), or raise the ceiling in the host's environment. Interrupted subagents can be resumed with `SendMessage`; tell them to re-check the screen first so nothing is done twice.
   - **Multi-app / multi-subagent concurrency**:
     - **Sequential (must NOT run in parallel)**: phases of the **same** app, or un-leased concurrent GUI writes fighting over the same display without a Display Lease.
     - **Parallel / Interleaved (safe with isolation)**: multiple subagents MAY be dispatched concurrently — each must pass a distinct `-AgentId <id>` (for snapshot isolation and Display Leases):
