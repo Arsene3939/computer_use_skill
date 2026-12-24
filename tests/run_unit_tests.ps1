@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Runs the 71-scenario unit test suite for CU.UserPreempt, CU.DaemonScheduler, and game-daily workflows on Windows PowerShell 5.1.
+  Runs the 76-scenario unit test suite for CU.UserPreempt, CU.DaemonScheduler, and game-daily workflows on Windows PowerShell 5.1.
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

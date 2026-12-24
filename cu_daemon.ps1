@@ -28,7 +28,7 @@
     __ping | __stop | __status | __reload_config | __preempt_status | __preempt_config -Ms <n> [-ThresholdPx <n>] [-MaxWaitSec <n>] [-IgnoreExternalInjected true|false] [-RestoreCursor true|false] [-RestoreFocus true|false]
     __preempt_rehook | __hud [-On|-Off]
     __abort [-Reason <text>] | __abort_status | __abort_clear | __abort_config -Hotkey <spec>
-    __leases | __lease -Agent <id> -Display <disp> [-TtlSec <n>] | __release -Agent <id> [-Display <disp>]
+    __leases | __lease -Agent <id> -Display <disp> [-TtlSec <n>] [-WaitSec <n>] | __release -Agent <id> [-Display <disp>]
     __lock -Agent <id> [-TtlSec <n>] | __unlock -Agent <id>
   The pipe only accepts the current user. Restart the daemon after editing cu_daemon.ps1 or cu_native.cs.
 #>
@@ -487,7 +487,21 @@ $workerScript = {
           if (-not $ag -or -not $dpRaw) { throw '__lease requires -Agent <id> -Display <disp>' }
           $dp = Resolve-DisplayKey $dpRaw
           $ttl = Get-ArgVal $trimmed 'TtlSec'; $ttlInt = if ($ttl -match '^\d+$') { [int]$ttl } else { 300 }
-          $writer.WriteLine([CU.DaemonScheduler]::AcquireDisplayLease($dp, $ag, $ttlInt))
+          $waitSec = Get-ArgVal $trimmed 'WaitSec'; [long]$waitLong = 0
+          if ($waitSec -and [long]::TryParse($waitSec, [ref]$waitLong) -and $waitLong -gt 0) {
+            if ($waitLong -gt 3600) { $waitLong = 3600 }
+          } else { $waitLong = 0 }
+          $waitInt = [int]$waitLong
+          $writer.WriteLine([CU.DaemonScheduler]::AcquireDisplayLease($dp, $ag, $ttlInt, ($waitInt * 1000), $onQueueBeat, 5000))
+        } catch [OperationCanceledException] {
+          if ($_.Exception.Message -like '*CLIENT_DISCONNECTED*') {
+            Write-WorkerLog "client disconnected while waiting for display lease -> cancelling wait"
+            return
+          }
+          Sync-WorkerAbortFile
+          $aborted = $true
+          $writer.WriteLine((Format-AbortError))
+          break
         } catch { $writer.WriteLine("ERROR: $($_.Exception.Message)"); break }
         continue
       }

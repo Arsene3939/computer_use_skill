@@ -100,7 +100,7 @@ Daemon: `run_in_session1.ps1 -Daemon status|check|start|stop|restart` (**restart
 
 ## Same-Monitor Multi-Game Interleaving (Display Lease Lock)
 - `apps\wuthering_waves\farm_sim.ps1` and `apps\nte\farm_domain.ps1` automatically acquire a script-level Display Lease (`__lease -Agent <id> -Display <disp> -TtlSec 90`), auto-renew it every 20s during execution, bring their own game window to the foreground on handoff, and release it (`__release`) on exit or abort.
-- If multiple game daily subagents share the **same monitor**, each subagent must hold `__lease -Agent <id> -Display primary -TtlSec 90` (waiting on `DISPLAY_LEASE_CONFLICT` if another game is active), call `activate -Text "<game>"` before interacting, and call `__release -Agent <id> -Display primary` when finishing or yielding between segments — preventing cross-game misclicks while still allowing dual-monitor parallelism on separate displays (`-Display primary` vs `-Display secondary`).
+- If multiple game daily subagents share the **same monitor**, each subagent must hold `__lease -Agent <id> -Display primary -TtlSec 90 [-WaitSec <n>]` (with `-WaitSec <n>` for FIFO handoff on release/expiry; omitting `-WaitSec` immediately returns `DISPLAY_LEASE_CONFLICT`), call `activate -Text "<game>"` before interacting, and call `__release -Agent <id> -Display primary` when finishing or yielding between segments — preventing cross-game misclicks while still allowing dual-monitor parallelism on separate displays (`-Display primary` vs `-Display secondary`).
 
 ## Rules of thumb
 - Coordinates are **global** physical pixels; use grid labels / element list / OCR centers, not pixels of a scaled image.
