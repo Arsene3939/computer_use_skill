@@ -70,8 +70,14 @@ class LD:
     def console_cmd(self, *args, timeout=30):
         return self._run([self.console, *args], timeout=timeout)
 
-    def shell(self, index, cmd, timeout=30):
-        return self._run([self.shell_exe, "-s", str(index), cmd], timeout=timeout)
+    def shell(self, index, cmd, timeout=240):
+        # ld.exe can block for a minute or more while the game is loading, then recovers. Never kill it early:
+        # killing a blocked ld.exe sends SIGINT to every Android process (system_server, surfaceflinger... die).
+        t0 = time.time()
+        out = self._run([self.shell_exe, "-s", str(index), cmd], timeout=timeout)
+        if time.time() - t0 > 10:
+            log(f"#{index}: ld.exe was blocked for {time.time() - t0:.0f}s: {cmd[:40]}")
+        return out
 
     def list2(self):
         """{index: dict(top_hwnd, android_started, pid, w, h)}"""

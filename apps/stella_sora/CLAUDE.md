@@ -20,7 +20,8 @@
   （config `statusSettings.sharedPictures`，預設 `Documents\XuanZhi9\Pictures`）讀回並縮成 1600×900 比對 `templates\`；
   點擊用 `ld -s <i> "input tap x y"`（直接進 Android，不受視窗大小、遮擋、DPI 影響，也**不會**被同步器複製）。
 - 台服冷啟動偶爾反覆出現 `game not in foreground (crashed?) -> runapp`（數次）才進標題，腳本會自行恢復，整體可拖到約 5 分鐘。
-- 曾因 `ld -s <i> screencap` 逾時 30 s 直接 `FAILED`（TimeoutExpired）；模擬器與遊戲仍在跑，隱藏廣告視窗後重跑即從當前狀態續跑到大廳（約 2 分）。
+- **絕不可中途殺掉卡住的 `ld.exe`**（`timeout N ld.exe`、subprocess 逾時、daemon `exec` 的短 `-Timeout` 都算）：遊戲載入期間 `ld.exe` 會整個阻塞約 35–65 s 後自行恢復；此時殺掉它，Android 內所有行程會一起收到 SIGINT，`system_server`／`surfaceflinger` 死亡（症狀：`Can't find service: window`、畫面停格、`game not in foreground` 無限重複）→ 只能 `ldconsole quit` 後重開（2026-12-24 實測兩次）。`launch.py` 已改為等到 240 s、`ss_lib` 放寬到 50 s；日誌的 `ld.exe was blocked for Ns` 屬正常。
+- 主螢幕同時跑大型 PC 遊戲時載入明顯變慢（單台約 3–5 分），可錯開啟動；先到大廳的那台可先跑 `-Step pre_stamina`。
 - 有時記 `synchronizer NOT confirmed`（主控標題仍為「雷電模擬器」、無「正在同步」）→ 進大廳後 `activate` 主控送 `Ctrl+9` 即可開啟。
 
 ## 啟動畫面序列（兩服相同）

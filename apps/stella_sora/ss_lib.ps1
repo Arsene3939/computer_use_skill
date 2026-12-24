@@ -56,7 +56,7 @@ function Invoke-CU([string[]]$Batch) {
 
 function SS-Log([string]$msg) { Write-Host ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $msg) }
 
-function SS-Ld([string]$args_, [int]$timeout = 20) {
+function SS-Ld([string]$args_, [int]$timeout = 50) {   # killing a blocked ld.exe SIGINTs all of Android -> be patient
   return Invoke-CU @("exec -Text '$SS_LdDir\$args_' -Timeout $timeout")
 }
 
@@ -132,7 +132,7 @@ function SS-Ocr([int]$i, [string]$rect = '', [double]$scale = 1, [switch]$NoCap)
   }
   if ($scale -gt 1) { $ocr += " -Scale $scale" }
   $cmds = @($ocr)
-  if (-not $NoCap) { $cmds = @("exec -Text '$SS_LdDir\ld.exe -s $i screencap -p /sdcard/Pictures/$name' -Timeout 20") + $cmds }
+  if (-not $NoCap) { $cmds = @("exec -Text '$SS_LdDir\ld.exe -s $i screencap -p /sdcard/Pictures/$name' -Timeout 50") + $cmds }
   $out = Invoke-CU $cmds
   $lines = @()
   foreach ($l in ($out -split "`n")) {
