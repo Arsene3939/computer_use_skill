@@ -14,6 +14,7 @@
   - `run_in_session1.ps1 exec` 現為 headless 指令，繞過 Input Lock、Display Lease 與 User Lock（僅遵循緊急中止 `ABORTED_BY_USER`），不會卡住其他 agent 的 GUI 或 `exec`；但仍建議以背景啟動避免單次指令逾時：
     `run_in_session1.ps1 exec -Text 'start "" /min <venv>\python.exe apps\stella_sora\launch.py --instances 0,2 --no-sync --no-pause' -Timeout 20`，再看 `launch.log` 的 `=== done`。
   - 日誌：`apps\stella_sora\launch.log`（gitignored），結束行 `=== done`，失敗時 `FAILED:` + traceback（主控台會停留 120 s）。
+  - `--positions "x,y,高;x,y,高"`（順序同 `--instances`）可指定各視窗確切位置，取代右上／左下排版。同一實例已有 launch 在跑時，後啟動的會直接結束。
 - 流程：`ldconsole launch` → 等 `list2` 的 `android_started` 與 `sys.boot_completed` → 視窗排在**主螢幕工作區內**
   （第 1 個實例右上、第 2 個左下）→ 開同步器 → `ldconsole runapp` → 依截圖狀態機點到大廳。冷啟動實測約 1.5–2.5 分。
 - 狀態判斷用 Android 截圖：`ld -s <i> "screencap -p /sdcard/Pictures/x.png"`，從實例共享圖片資料夾

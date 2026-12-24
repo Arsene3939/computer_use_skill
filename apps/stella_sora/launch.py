@@ -299,6 +299,23 @@ def window_rect(hwnd):
     return r.left, r.top, r.right, r.bottom
 
 
+def place_exact(hwnd, x, y, height, behind=False):
+    """Top-left at (x, y) with `height`. Move first, resize second: resizing while the window crosses onto a
+    monitor with another DPI makes LDPlayer rescale it again (x0.8 at 125%) shortly afterwards."""
+    user32.ShowWindow(hwnd, SW_RESTORE)
+    l, t, r, b = window_rect(hwnd)
+    ratio = (r - l) / max(1, b - t)
+    after, flags = (1, 0x0010) if behind else (0, 0x0004 | 0x0010)   # HWND_BOTTOM | SWP_NOZORDER, SWP_NOACTIVATE
+    for _ in range(4):
+        user32.SetWindowPos(hwnd, after, x, y, 0, 0, flags | 0x0001)   # SWP_NOSIZE
+        time.sleep(0.6)
+        user32.SetWindowPos(hwnd, after, x, y, round(height * ratio), height, flags)
+        time.sleep(1.2)
+        l, t, r, b = window_rect(hwnd)
+        if abs(b - t - height) <= 3 and abs(l - x) <= 3 and abs(t - y) <= 3:
+            return
+
+
 def place(hwnd, height, corner, work_area=None, behind=False):
     """Resize to `height` (LDPlayer derives width from its aspect ratio), then put the
     window flush against `corner` ('tr' or 'bl') of `work_area` (default: primary work area)."""
@@ -381,6 +398,12 @@ def default_ld_dir():
     return r"C:\LDPlayer\LDPlayer9"
 
 
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+k32.CreateMutexW.restype = wt.HANDLE
+k32.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
+_MUTEXES = []   # held until the process exits
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ld-dir", default=default_ld_dir())
@@ -390,6 +413,8 @@ def main():
     ap.add_argument("--no-sync", action="store_true", help="do not turn on the synchronizer")
     ap.add_argument("--no-arrange", action="store_true", help="leave emulator windows where they are")
     ap.add_argument("--work-area", default="", help="target work area L,T,R,B (overrides primary monitor)")
+    ap.add_argument("--positions", default="", help="exact 'x,y,height;x,y,height' per instance (same order as "
+                    "--instances); overrides the corner layout")
     ap.add_argument("--behind", action="store_true", help="place windows at HWND_BOTTOM without activating")
     ap.add_argument("--no-pause", action="store_true", help="on error exit immediately")
     args = ap.parse_args()
@@ -397,6 +422,13 @@ def main():
     con = ctypes.windll.kernel32.GetConsoleWindow()
     if con:
         user32.ShowWindow(con, SW_MINIMIZE)
+
+    # one launcher per emulator instance: a second start (double click) would fight over the screencap file
+    for idx in sorted({int(v) for v in args.instances.split(",") if v.strip()}):
+        _MUTEXES.append(k32.CreateMutexW(None, False, f"stella_sora_launch_{idx}"))
+        if ctypes.get_last_error() == 183:   # ERROR_ALREADY_EXISTS
+            print(f"instance #{idx}: another launcher is already running -> exit", flush=True)
+            return
 
     ld = LD(args.ld_dir)
     insts = [Instance(ld, int(s)) for s in args.instances.split(",") if s.strip()]
@@ -426,7 +458,12 @@ def main():
         log(f"{inst}: Android booted (hwnd={inst.hwnd})")
 
     # 3. arrange windows on target work area (default: primary monitor)
-    if not args.no_arrange:
+    if not args.no_arrange and args.positions:
+        for inst, pos in zip(insts, args.positions.split(";")):
+            x, y, h = map(int, pos.split(","))
+            place_exact(inst.hwnd, x, y, h, behind=args.behind)
+            log(f"{inst}: window -> {window_rect(inst.hwnd)}")
+    elif not args.no_arrange:
         if args.work_area:
             L, T, R, B = map(int, args.work_area.split(","))
         else:
