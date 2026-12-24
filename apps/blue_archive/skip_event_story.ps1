@@ -20,7 +20,8 @@ param(
     [switch]$NoLease,
     [int]$QuestFrom = 0,        # >0: skip Story; fight Quest stages QuestFrom..QuestTo once each
     [int]$QuestTo = 0,
-    [switch]$AutoFormation      # press quick-edit -> auto -> confirm before every sortie (event-bonus team)
+    [switch]$AutoFormation,     # press quick-edit -> auto -> confirm before every sortie (event-bonus team)
+    [switch]$StoryOnly          # never enter Quest/Challenge stages: re-select the Story tab before each entry
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,6 +31,7 @@ $cu = Join-Path $root 'run_in_session1.ps1'
 
 $leaseCfg = Get-CULeaseConfig $root
 $leaseAcquired = $false
+$isJp = ($Window -eq 'BlueArchive')   # JP client window title has no space
 $t0 = Get-Date
 
 function Log([string]$msg) {
@@ -141,8 +143,15 @@ function Run-VnAndBattleUntilEventHub($rect, [string]$winEsc, [int]$stageTimeout
         if ($all -match '是否略過|スキップしますか|スキップしても|ストーリーをスキップ|概要.*確認|あらすじ.*(OK|確認)') {
             $unknownStreak = 0
             $skippedCount++
-            Log "skip confirm (#$skippedCount) -> Space"
-            Invoke-Cu @("activate -Text '$winEsc'", "key -Keys 'space'", 'wait -Ms 2200') | Out-Null
+            # JP dialog is confirmed with OK / Enter (Space does nothing there); TW uses Space
+            $okSkip = $L | Where-Object { $_.T -match '^OK$' -and $_.X -gt ($rect.L + 0.5 * $rect.W) -and $_.Y -gt ($rect.T + 0.5 * $rect.H) } | Select-Object -First 1
+            if ($okSkip) {
+                Log "skip confirm (#$skippedCount) -> click OK ($($okSkip.X),$($okSkip.Y))"
+                Invoke-Cu @("activate -Text '$winEsc'", "click -X $($okSkip.X) -Y $($okSkip.Y)", 'wait -Ms 2200') | Out-Null
+            } else {
+                Log "skip confirm (#$skippedCount) -> Space"
+                Invoke-Cu @("activate -Text '$winEsc'", "key -Keys 'space'", 'wait -Ms 2200') | Out-Null
+            }
             continue
         }
 
@@ -160,7 +169,7 @@ function Run-VnAndBattleUntilEventHub($rect, [string]$winEsc, [int]$stageTimeout
                 Invoke-Cu @(
                     "activate -Text '$winEsc'",
                     "click -X $($menuBtn.X) -Y $($menuBtn.Y)",
-                    'wait -Ms 450',
+                    'wait -Ms 1000',
                     "click -X $($pSkip.X) -Y $($pSkip.Y)",
                     'wait -Ms 650'
                 ) | Out-Null
@@ -183,9 +192,10 @@ function Run-VnAndBattleUntilEventHub($rect, [string]$winEsc, [int]$stageTimeout
             $unknownStreak = 0
             if ($AutoFormation -and -not $script:autoFormed) {
                 $qe = Pt $rect 0.9385 0.257; $au = Pt $rect 0.4875 0.824; $cf = Pt $rect 0.913 0.823
-                $o = Invoke-Cu @("activate -Text '$winEsc'", "click -X $($qe.X) -Y $($qe.Y)", "wait_for -Condition ocr -Text '可編輯部隊的學生' -Timeout 6", 'wait -Ms 500',
-                    "click -X $($au.X) -Y $($au.Y)", "wait_for -Condition ocr -Text '已自動編輯部隊' -Timeout 4", 'wait -Ms 1200',
-                    "click -X $($cf.X) -Y $($cf.Y)", "wait_for -Condition ocr -Text '部隊資訊' -Timeout 6", 'wait -Ms 1200',
+                $tx = if ($isJp) { @('生徒を部隊に編成', '自動的に部隊', '部隊情報') } else { @('可編輯部隊的學生', '已自動編輯部隊', '部隊資訊') }
+                $o = Invoke-Cu @("activate -Text '$winEsc'", "click -X $($qe.X) -Y $($qe.Y)", "wait_for -Condition ocr -Text '$($tx[0])' -Timeout 6", 'wait -Ms 500',
+                    "click -X $($au.X) -Y $($au.Y)", "wait_for -Condition ocr -Text '$($tx[1])' -Timeout 4", 'wait -Ms 1200',
+                    "click -X $($cf.X) -Y $($cf.Y)", "wait_for -Condition ocr -Text '$($tx[2])' -Timeout 6", 'wait -Ms 1200',
                     "screenshot -NoGrid -Scale 0.5 -Jpeg -Out screenshots\ba_quest_team_$($script:questNo).jpg")
                 if ($o -cmatch 'ERROR|TIMEOUT') { Log "ERROR: auto formation failed: $($o.Trim())"; return 'AUTOFORM_FAILED' }
                 $script:autoFormed = $true
@@ -227,7 +237,7 @@ function Run-VnAndBattleUntilEventHub($rect, [string]$winEsc, [int]$stageTimeout
         if ($hasStagePopup) {
             $unknownStreak++
             if ($unknownStreak -ge 2) {
-                $sBtn = $L | Where-Object { $_.T -match '^(進入章節|ストーリー開始|任務開始|エピソード開始)$' } | Select-Object -First 1
+                $sBtn = $L | Where-Object { $_.T -match '^(進入章節|ストーリー開始|任務開始|エピソード開始|エピソード入場)$' } | Select-Object -First 1
                 if ($sBtn) {
                     Log "stage popup still open -> click '$($sBtn.T)' ($($sBtn.X),$($sBtn.Y))"
                     Invoke-Cu @("activate -Text '$winEsc'", "click -X $($sBtn.X) -Y $($sBtn.Y)", 'wait -Ms 2200') | Out-Null
@@ -292,7 +302,7 @@ try {
     if ($QuestFrom -gt 0) {
         for ($q = $QuestFrom; $q -le $QuestTo; $q++) {
             $script:questNo = $q; $script:autoFormed = $false
-            $tab = Pt $rect 0.84 0.153; $ps = Pt $rect 0.75 0.55
+            $tab = if ($isJp) { Pt $rect 0.7375 0.152 } else { Pt $rect 0.84 0.153 }; $ps = Pt $rect 0.75 0.55
             $amt = if ($q -le 4) { 30 } else { -30 }
             $o = Invoke-Cu @("activate -Text '$winEsc'", "click -X $($tab.X) -Y $($tab.Y)", 'wait -Ms 1000', "scroll -X $($ps.X) -Y $($ps.Y) -Amount $amt", 'wait -Ms 1200', 'ocr')
             $L = Get-Lines $o
@@ -324,7 +334,7 @@ try {
     # ============================================================
     $stagesCleared = 0
     $scrolledAfterReplay = $false
-    $needSelectStoryTab = $false
+    $needSelectStoryTab = [bool]$StoryOnly
     $idleLoops = 0
     $emptyStreak = 0
 
@@ -367,6 +377,11 @@ try {
 
         # If Stage Info popup is already open
         if ($all -match '章節資訊|ステージ情報|エピソード情報|チャプター情報|任務情報|任務資訊|進入章節|ストーリー開始|任務開始|獲得期待獎勵|獲得期待報酬|獲得可能報酬') {
+            if ($StoryOnly -and $all -match '任務目標|掃討|掃蕩') {
+                Log "StoryOnly: this popup is a Quest/Challenge stage -> closing with Esc, Story done."
+                Invoke-Cu @("activate -Text '$winEsc'", "key -Keys 'esc'", 'wait -Ms 600') | Out-Null
+                break
+            }
             $isFirstClear = ($all -match '首次|初回')
             if (-not $isFirstClear) {
                 Log "Stage popup has no First-Clear marker (首次/初回) -> closing with Esc."
@@ -389,7 +404,7 @@ try {
             $stageMatch = [regex]::Match($all, '(?:^|\|\s*)(0?\d|1\d|2\d)\s*[\| ]')
             $stLabel = if ($stageMatch.Success) { "Stage $($stageMatch.Groups[1].Value)" } else { "Stage #$($stagesCleared + 1)" }
 
-            $startBtn = $L | Where-Object { $_.T -match '^(進入章節|ストーリー開始|任務開始|エピソード開始)$' } | Select-Object -First 1
+            $startBtn = $L | Where-Object { $_.T -match '^(進入章節|ストーリー開始|任務開始|エピソード開始|エピソード入場)$' } | Select-Object -First 1
             $scrolledAfterReplay = $false
             if ($startBtn) {
                 Log "Entering $stLabel (first-clear, $apNote) -> click '$($startBtn.T)' ($($startBtn.X),$($startBtn.Y))"
@@ -419,6 +434,7 @@ try {
                     $needSelectStoryTab = $false
                     continue
                 }
+                if ($StoryOnly) { Invoke-Cu @('wait -Ms 700') | Out-Null; continue }   # never click an entry on an unknown tab
             }
             # Find all unlocked '入場' buttons on the right list; pick the BOTTOM-MOST one
             # (since stages unlock sequentially 01->02->...->N, bottom-most unlocked 入場 is always the newest stage!)
@@ -446,6 +462,7 @@ try {
             $emptyStreak = 0
 
             $targetBtn = $enterBtns[$enterBtns.Count - 1]
+            if ($StoryOnly) { $needSelectStoryTab = $true }   # re-check the tab before the next entry
             Log "Clicking bottom-most '入場' ($($enterBtns.Count) visible) at ($($targetBtn.X),$($targetBtn.Y))"
             Invoke-Cu @("activate -Text '$winEsc'", "click -X $($targetBtn.X) -Y $($targetBtn.Y)", 'wait -Ms 750') | Out-Null
             continue

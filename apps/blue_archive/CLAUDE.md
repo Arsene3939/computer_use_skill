@@ -37,11 +37,7 @@
 - **點擊原則**：一律點**遊戲內按鈕**（PC 滑鼠／Android `input tap` 通用），不依賴 PC 快捷鍵（`Esc`／`Space` 只當備援）。
 - **視窗聚焦與隔離**：PC 兩服標題分別為 `Blue Archive`（台）／`BlueArchive`（日），`activate -Text` 子字串比對可精確區分（若只開其中一服，`BlueArchive` 也會以進程名命中台服）。同螢幕多遊戲時每批操作 `__lease` → `activate` → 操作 → `__release`，批次要短；點擊後以 OCR／截圖確認畫面確實是目標遊戲（曾發生持有 lease 時畫面被另一遊戲蓋回）。收尾方式依 `..\..\local\preference.md`。
 - **閒置自動隱藏 UI（PC）**：大廳與咖啡廳閒置數分鐘後所有按鈕消失；**第一下點擊只會叫回 UI**（不算摸頭／不觸發按鈕）→ 先點空白處（如牆面）再操作。
-- **活動劇情自動跳過腳本（台／日服 PC 版通用；腳本內部會用 `Space`／`Esc`，不適用 `ld` headless）**：`apps\blue_archive\skip_event_story.ps1`
-  - 用法：`powershell -ExecutionPolicy Bypass -File .\apps\blue_archive\skip_event_story.ps1 -Window "Blue Archive" -Display 1`（日服 `-Window "BlueArchive"`）。
-  - 功能：自動辨識目標螢幕解析度與位置、從活動 `Story` 分頁依序點擊最下方已解鎖 `入場`、檢查 `首次`/`初回` 標記（防重複進關浪費體力）、點選 `進入章節`/`任務開始`、自動點擊右上 `MENU` → `»`（SKIP）→ `Space` 跳過劇情、自動通過劇情戰鬥（`出撃`/`出擊` → `Battle Complete`/`VICTORY` → `OK`/`確認`）與獎勵彈窗，並自動檢查「後日談」與活動「任務／ミッション」一鍵領獎；內建防誤花青輝石保護（遇到 AP 不足／回復彈窗即按 `Esc` 並以 exit code `2` 安全停止）、Display Lease 與緊急中止檢查。按鈕皆以 OCR＋畫面比例區域定位（無寫死座標）。
-  - Quest 模式：加 `-QuestFrom 9 -QuestTo 12 [-AutoFormation]` 逐關各打一次並以 AP 差額驗證。`-AutoFormation` 每關出擊前按「快速編輯 → 自動 → 確認」（選活動掉落加成最高的隊伍，會覆寫目前部隊編成；1920×1080 每關約 75 秒）。
-  - 注意：Story 全破後遊戲會自動切到 `Quest` 分頁，不帶 `-QuestFrom` 時腳本會接著用目前隊伍把未首通的 Quest 一併打完。戰鬥的 `AUTO` 若為灰色須先手動點亮一次（之後會沿用）。
+- **新活動開幕（推 Quest 1–12、加成隊重打、跳過 Story 劇情）不屬於每日**：見同目錄 `event.md`。
 
 ### 通用按鈕座標與防坑（必讀）
 - **確認／取消雙鈕彈窗**：
