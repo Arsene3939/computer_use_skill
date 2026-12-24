@@ -41,3 +41,8 @@
 - **咖啡廳收益（AP 不夠時）**：`2354,1337` → 受取 `1280,1054`。
 - 單次點擊偶爾漏接，接著盲點會點到別的分頁；每步讀回畫面。大廳與業務頁的活動圖示會輪播，進去後核對活動名稱。
 - 重看劇情：已通關的話仍有「入場」、後日談仍有「再生する」（未實際重播過）。
+
+## 活動扭蛋機連抽 `spin_machine.ps1`
+- 先手動開到扭蛋頁（「カードデル」），再執行：`powershell -ExecutionPolicy Bypass -File .\apps\blue_archive\spin_machine.ps1 -Window "BlueArchive" -Display 1`。
+- 全程只點「回す」同一點（`1880,1189`，同一點也能關掉結果），每次點擊隨機延遲 `-MinDelayMs 300`～`-MaxDelayMs 700`；代幣歸零即停（exit 0），exit 1 是到上限、沒抽完。其他 exit code 見腳本開頭。
+- 實測 106 抽、平均每抽約 7.5 秒。其他活動的扭蛋機沒測過，頁面標題或按鈕位置不同時改 `-PageText`／`-RelX`／`-RelY`。
