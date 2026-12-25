@@ -54,15 +54,53 @@ Write-Heartbeat 'startup' 'running'
 if (-not $AgentId) { $AgentId = 'ww_farm_' + $PID }
 $script:LeaseCfg = Get-CULeaseConfig $script:RepoRoot
 $script:LeaseHeld = $false
+$script:InputLockHeld = $false
+$script:InputLockTtlSec = 90
 
-function Invoke-LeaseRenew {
-  if (-not $script:LeaseHeld) { return }
+function Enter-CombatInputLock {
+  if ($script:InputLockHeld) { return }
   try {
-    Renew-CUScriptSession $runner $AgentId $Display $script:LeaseCfg.TtlSec $script:LeaseCfg.RenewIntervalSec
+    $ok = Enter-CUInputLock $runner $AgentId $script:RepoRoot $script:InputLockTtlSec
+    if ($ok) {
+      $script:InputLockHeld = $true
+      Write-Host "  [lock] acquired global input lock for combat (ttl=$($script:InputLockTtlSec)s)"
+    } else {
+      Write-Host "  [lock] warning: could not acquire global input lock; continuing combat without exclusive input lock"
+    }
   } catch {
     if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
     if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 10 'DAEMON_OUTDATED' }
-    if ($_.Exception.Message -like '*DISPLAY_LEASE_CONFLICT*') { $script:LeaseHeld = $false; Exit-Script 11 'DISPLAY_LEASE_LOST' }
+    Write-Host "  [lock] warning: input lock error ($($_.Exception.Message)); continuing combat"
+  }
+}
+
+function Exit-CombatInputLock {
+  if (-not $script:InputLockHeld) { return }
+  $script:InputLockHeld = $false
+  Exit-CUInputLock $runner $AgentId
+}
+
+function Invoke-LeaseRenew {
+  if ($script:LeaseHeld) {
+    try {
+      Renew-CUScriptSession $runner $AgentId $Display $script:LeaseCfg.TtlSec $script:LeaseCfg.RenewIntervalSec
+    } catch {
+      if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
+      if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 10 'DAEMON_OUTDATED' }
+      if ($_.Exception.Message -like '*DISPLAY_LEASE_CONFLICT*') { $script:LeaseHeld = $false; Exit-Script 11 'DISPLAY_LEASE_LOST' }
+    }
+  }
+  if ($script:InputLockHeld) {
+    try {
+      $ok = Renew-CUInputLock $runner $AgentId $script:InputLockTtlSec $script:LeaseCfg.RenewIntervalSec
+      if (-not $ok) {
+        $script:InputLockHeld = $false
+        Write-Host "  [lock] warning: global input lock renewal failed; continuing combat without exclusive input lock"
+      }
+    } catch {
+      if ($_.Exception.Message -like '*ABORTED_BY_USER*') { Exit-Script 9 'ABORTED_BY_USER' }
+      if ($_.Exception.Message -like '*DAEMON_OUTDATED*') { Exit-Script 10 'DAEMON_OUTDATED' }
+    }
   }
 }
 
@@ -105,6 +143,7 @@ function Exit-Script([int]$code, [string]$status) {
   $st = if ($code -eq 0) { 'done' } elseif ($code -eq 9) { 'aborted' } else { 'error' }
   Write-Heartbeat 'exit' $st "code=$code $status"
   if ($code -notin @(0, 3, 9, 10, 11) -and $script:LeaseHeld) { try { $null = Invoke-CU @("screenshot -Scale 0.5 -Jpeg") } catch {} }
+  Exit-CombatInputLock
   if ($script:LeaseHeld) {
     $script:LeaseHeld = $false
     Exit-CUScriptSession $runner $AgentId $Display
@@ -460,6 +499,8 @@ function Start-Challenge {
 }
 
 function Invoke-Combat {
+  Enter-CombatInputLock
+  try {
   $null = Invoke-CU @("key -Keys '1'")
   $clearedHits = 0; $unknownChunks = 0
 
@@ -540,6 +581,9 @@ function Invoke-Combat {
     }
   }
   return $false
+  } finally {
+    Exit-CombatInputLock
+  }
 }
 
 # 左上任務追蹤欄判讀：
@@ -689,6 +733,7 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
 }
 Exit-Script 0 "DONE (MaxRounds $MaxRounds reached)"
 } finally {
+  Exit-CombatInputLock
   if ($script:LeaseHeld) {
     $script:LeaseHeld = $false
     Exit-CUScriptSession $runner $AgentId $Display

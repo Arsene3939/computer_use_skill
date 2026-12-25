@@ -36,6 +36,7 @@
 - 戰鬥與領獎流程：
   1. 進副本後執行 `apps\wuthering_waves\farm_sim.ps1`（搭配 `marker_finder.ps1`）：開戰 → 戰鬥 → **自動找回音之鑰** → 領獎 → 再次挑戰，剩餘結晶波片 `< -MinWaveplates`（預設 40）或達 `-MaxRounds` 自動離本。參數：`-MaxRounds`、`-MaxCombatChunks`、`-StartWithRetry`、`-SkipStart`、`-RewardOnly`（跳過第 1 輪開戰/戰鬥，直接找領獎點）、`-OpenOnly`（打開領獎窗即停、不領取）、`-MaxNavSteps`、`-PitchUp`、`-NavTimeoutSec`、`-MaxTotalMinutes`、`-SingleClaim`（一律單倍）。
      - **結果判讀**：最後一行 `RESULT: <狀態>`，exit code `0` 完成／`2` 找不到領獎點／`3` 遊戲未執行／`4` 開戰或再次挑戰失敗／`5` 超過整體時間／`7` 領獎後讀不到剩餘體力／`8` 戰鬥打滿 `-MaxCombatChunks` 仍沒看到結束證據／`9` 使用者緊急中止 (`ABORTED_BY_USER`)／`10` daemon 過期 (`DAEMON_OUTDATED`)／`11` Display Lease 遺失或等候逾時 (`DISPLAY_LEASE_LOST` / `DISPLAY_LEASE_WAIT_TIMEOUT`)；非 0 時已自動截圖（`3`/`9`/`10`/`11` 除外），依截圖接手（見下方手動備援），處理完再視剩餘體力以 `-StartWithRetry` 或 `-RewardOnly` 續跑。
+     - **戰鬥期間全域輸入鎖**：`Invoke-Combat` 會在戰鬥期間自動持有全域 Input Lock（`__lock`／`__unlock`，定期續約並在戰鬥結束或中止時立刻釋放），避免多 Agent 並行操作其他視窗時在戰鬥 chunk 之間插隊搶走焦點導致角色呆站挨打；仍完全服從使用者搶佔與緊急中止熱鍵。
      - **戰鬥結束判定**：只認任務欄「領取(獎勵)」或連 2 次讀到 `N/N`。**大招／變身演出會把整個 HUD（小地圖、任務欄、頭像）藏起來數秒**，讀不到字絕不可當成結束。讀不到時快速重讀 2 次後直接打下一段，不原地久等。
      - 每輪印 `[time] round N | start= combat= nav= claim= retry=` 各階段秒數。實測（共鳴促劑、單倍）每輪約 83–145 秒：開戰 6 s、戰鬥 37–91 s、找領獎點 30–42 s、領取 3 s、再次挑戰 6–10 s。
      - 腳本內 `Invoke-CU` 直接在本程序呼叫 client（~50 ms）；另開 `powershell.exe` 每次 ~1.2 s，會讓攻擊段之間明顯停頓。
