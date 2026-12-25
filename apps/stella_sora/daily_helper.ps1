@@ -1,5 +1,5 @@
 ﻿param(
-  [ValidateSet('commissions', 'procurement', 'friends', 'shop', 'support', 'tower', 'tasks', 'pre_stamina', 'post_rescue', 'close_emus', 'lobby', 'one_date')]
+  [ValidateSet('commissions', 'procurement', 'friends', 'shop', 'support', 'tower', 'tasks', 'pre_stamina', 'post_rescue', 'close_emus', 'lobby')]
   [string]$Step = 'pre_stamina',
   [int[]]$Instances = @(0, 2)
 )
@@ -14,8 +14,6 @@
 #   .\daily_helper.ps1 -Step post_rescue      # shop -> support -> tower -> tasks
 #   .\daily_helper.ps1 -Step close_emus       # ldconsole quit both instances, verify processes are gone
 #   .\daily_helper.ps1 -Step tower -Instances 2   # one step on one server (2 = TW)
-#   one_date (legacy, mouse + synchronizer) -> daily_helper_legacy.ps1
-if ($Step -eq 'one_date') { & (Join-Path $PSScriptRoot 'daily_helper_legacy.ps1') -Step one_date; exit $LASTEXITCODE }
 
 . (Join-Path $PSScriptRoot 'ss_lib.ps1')
 
