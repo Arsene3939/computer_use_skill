@@ -26,6 +26,10 @@ app-specific operational guides.
   coordinates, script usage, pitfalls. Anything that depends on the user's choices — which
   accounts/servers/instances exist, daily scope and routes, team or target choices, inventory,
   personal progress, wrap-up habits — belongs in `local\preference.md` only (no copies in notes).
+- `apps\<app>\CLAUDE.md` for games holds **only what daily runs need**: launch/login, UI basics,
+  daily tasks, stamina farming, reward claiming, wrap-up, and their pitfalls. Everything else (limited-time
+  events, minigames, weekly modes, first-clear pushes) goes in a separate file in the same folder
+  (e.g. `event.md`, `minigame_<name>.md`), with only a one-line pointer in `CLAUDE.md`.
 - Keep personal account details, UIDs, display setups, and personal routines in
   `local\preference.md` — never commit personal data into shared guides.
 

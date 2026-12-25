@@ -74,12 +74,18 @@ function Enter-CUScriptSession(
   $qDisp = $Display -replace "'", "''"
   $leaseCmd = "__lease -Agent '$qAgent' -Display '$qDisp' -TtlSec $TtlSec"
 
+  # First try returns at once (so the wait gets logged); after that join the daemon's FIFO queue with
+  # -WaitSec, which hands the lease over on release/expiry. A daemon without -WaitSec answers
+  # immediately with DISPLAY_LEASE_CONFLICT, and the 1.5s retry below still covers that case.
+  $queueSec = 0
   while ($true) {
     if ($RepoRoot -and (Test-CUAborted $RepoRoot)) {
       throw 'ABORTED_BY_USER: emergency abort active while waiting for display lease'
     }
+    $cmd = if ($queueSec -gt 0) { "$leaseCmd -WaitSec $queueSec" } else { $leaseCmd }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
     try {
-      $out = & $RunnerPath -Batch $leaseCmd 2>&1
+      $out = & $RunnerPath -Batch $cmd 2>&1
       $text = ($out -join "`n")
     } catch {
       $text = "ERROR: $_"
@@ -123,7 +129,8 @@ function Enter-CUScriptSession(
       $lastLog = Get-Date
       Write-Host "  [lock] waiting for display '$Display' lease (another game/agent is active)..."
     }
-    Start-Sleep -Milliseconds 1500
+    if ($queueSec -gt 0 -and $sw.ElapsedMilliseconds -lt 1500) { Start-Sleep -Milliseconds 1500 }
+    $queueSec = [Math]::Min(3600, [Math]::Max(1, [int][Math]::Ceiling(($deadline - (Get-Date)).TotalSeconds)))
   }
 }
 
