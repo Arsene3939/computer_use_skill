@@ -5,23 +5,19 @@
 $ErrorActionPreference = 'Stop'
 $runner = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'run_in_session1.ps1'
 $rng = [System.Random]::new()
+. (Join-Path (Split-Path $PSScriptRoot -Parent) '_common.ps1')
+$repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 
 function Invoke-CU([string[]]$Batch) {
-  $global:LASTEXITCODE = 0
-  $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $runner -Batch $Batch 2>&1
-  $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
-  $s = ($out -join "`n")
-  if ($s -match '(?m)^ERROR:.*ABORTED_BY_USER') {
-    Write-Host 'ERROR: ABORTED_BY_USER'
-    Write-Host 'RESULT: ABORTED_BY_USER'
-    exit 9
-  }
-  if ($s -match '(?m)^ERROR:.*DAEMON_OUTDATED' -or $code -eq 3) {
-    $msg = ($s -split "`n" | Where-Object { $_ -match '(?m)^ERROR:.*DAEMON_OUTDATED' } | Select-Object -First 1)
-    if (-not $msg) { $msg = 'ERROR: DAEMON_OUTDATED' }
-    Write-Host $msg
-    Write-Host 'RESULT: DAEMON_OUTDATED'
-    exit 3
+  # 直接在本程序呼叫 client（另開 powershell.exe 每次多 ~1.2 s）
+  try {
+    $s = Invoke-CUBatch $runner $Batch $repoRoot
+  } catch {
+    $msg = $_.Exception.Message
+    Write-Host "ERROR: $msg"
+    if ($msg -like '*ABORTED_BY_USER*') { Write-Host 'RESULT: ABORTED_BY_USER'; exit 9 }
+    if ($msg -like '*DAEMON_OUTDATED*') { Write-Host 'RESULT: DAEMON_OUTDATED'; exit 10 }
+    throw
   }
   return $s
 }
@@ -42,6 +38,9 @@ function Get-Stamina {
   return -1
 }
 
+# 防呆：遊戲不在、活力連續讀不到、或打完活力沒減少（結算／領獎沒走完）就停，不盲點
+$unread = 0; $same = 0; $prevStam = -1
+
 for ($round = 1; $round -le $MaxRounds; $round++) {
   $stam = Get-Stamina
   Write-Host "=== Round $round | Stamina: $stam ==="
@@ -49,6 +48,15 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
     Write-Host "Stamina depleted ($stam < 8). Stopping!"
     break
   }
+  if (-not (Get-Process -Name HTGame -ErrorAction SilentlyContinue)) { Write-Host 'RESULT: GAME_NOT_RUNNING'; exit 3 }
+  if ($stam -lt 0) { $unread++ } else { $unread = 0 }
+  if ($stam -ge 0 -and $stam -eq $prevStam) { $same++ } else { $same = 0 }
+  if ($unread -ge 2 -or $same -ge 2) {
+    Write-Host (Invoke-CU @('screenshot -NoGrid -Scale 0.5'))
+    Write-Host "RESULT: STUCK (unreadable=$unread unchanged=$same)"
+    exit 4
+  }
+  if ($stam -ge 0) { $prevStam = $stam }
 
   # Start business
   $null = Invoke-CU @("activate -Text NTE", "click -X 1720 -Y 995", "wait -Ms 3200")
@@ -94,3 +102,4 @@ for ($round = 1; $round -le $MaxRounds; $round++) {
   $null = Invoke-CU @("click -X 1165 -Y 830", "wait -Ms 1800", "click -X 960 -Y 800", "wait -Ms 1200")
 }
 Write-Host "Done!"
+Write-Host "RESULT: DONE (stamina: $(Get-Stamina))"
