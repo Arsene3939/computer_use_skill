@@ -334,7 +334,11 @@ function Find-And-Open-Reward {
         $noTextAhead = 0
         $lastDist = $null
         $lastDir = [math]::Sign($idx)
-        if ([math]::Abs($idx) -gt 450 * $k) { $u = 600 * $lastDir }           # 貼側邊：至少 60° 外
+        if ([math]::Abs($idx) -gt 450 * $k) {
+          # 貼側邊：約 60° 外；方向剛翻轉＝上次轉過頭（目標其實在視野內）→ 只轉一半，避免 ±600 來回擺盪
+          $mag = if ($script:lastTurnSign -ne 0 -and $lastDir -ne $script:lastTurnSign) { 300 } else { 600 }
+          $u = $mag * $lastDir; $script:lastTurnSign = $lastDir
+        }
         else { $u = [int][math]::Round($idx * $unitsPerPx * $script:turnGain); Register-Turn $u }   # 偏一點：等比例
         Write-Host "  [nav] step $step | icon at ($($ic.X),$($ic.Y)) w/o distance -> turn $u"
         $null = Invoke-CU @("move_rel -X $u -Y 0", "wait -Ms 450")
