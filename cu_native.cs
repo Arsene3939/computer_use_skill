@@ -733,7 +733,13 @@ public static class DaemonScheduler {
     public long ExpiresAtMs;
   }
 
+  class DisplayLeaseWaiter {
+    public string DisplayKey;
+    public string AgentId;
+  }
+
   static readonly Dictionary<string, LeaseInfo> _displayLeases = new Dictionary<string, LeaseInfo>(StringComparer.OrdinalIgnoreCase);
+  static readonly LinkedList<DisplayLeaseWaiter> _displayLeaseWaitQueue = new LinkedList<DisplayLeaseWaiter>();
   static readonly Dictionary<string, long> _lastFocusedHwnd = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
   static readonly LinkedList<string> _waitQueue = new LinkedList<string>();
 
@@ -790,6 +796,7 @@ public static class DaemonScheduler {
 
   public static int ActiveTaskWorkers { get { return Volatile.Read(ref _activeTaskWorkers); } }
   public static int QueuedInputCount { get { lock (_sync) { return _waitQueue.Count; } } }
+  public static int QueuedDisplayLeaseCount { get { lock (_sync) { return _displayLeaseWaitQueue.Count; } } }
   public static int PendingTaskCount() {
     int tasks = Volatile.Read(ref _activeTaskWorkers);
     int waiting = UserPreempt.WaitingCount + QueuedInputCount;
@@ -821,6 +828,7 @@ public static class DaemonScheduler {
   public static void ResetForTest() {
     lock (_sync) {
       _displayLeases.Clear();
+      _displayLeaseWaitQueue.Clear();
       _lastFocusedHwnd.Clear();
       _waitQueue.Clear();
       Volatile.Write(ref _activeWorkers, 0);
@@ -1187,53 +1195,168 @@ public static class DaemonScheduler {
   }
 
   // ---------- Display Leases ----------
+  static bool DisplayKeysOverlap(string a, string b) {
+    return string.Equals(a, "all", StringComparison.OrdinalIgnoreCase) ||
+           string.Equals(b, "all", StringComparison.OrdinalIgnoreCase) ||
+           string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+  }
+
   static void PurgeExpiredLocked(long nowMs) {
+    bool pulsed = false;
     var expired = new List<string>();
     foreach (var kv in _displayLeases) {
       if (kv.Value.ExpiresAtMs <= nowMs) expired.Add(kv.Key);
     }
-    foreach (var k in expired) _displayLeases.Remove(k);
+    if (expired.Count > 0) {
+      foreach (var k in expired) _displayLeases.Remove(k);
+      pulsed = true;
+    }
     if (_inputLeaseAgent != null && _inputLeaseExpiresAtMs <= nowMs) {
       _inputLeaseAgent = null;
       _inputLeaseExpiresAtMs = 0;
-      Monitor.PulseAll(_sync);
+      pulsed = true;
     }
+    if (pulsed) Monitor.PulseAll(_sync);
+  }
+
+  static string FindDisplayLeaseConflictLocked(string displayKey, string agentId, long now) {
+    if (string.Equals(displayKey, "all", StringComparison.OrdinalIgnoreCase)) {
+      foreach (var kv in _displayLeases) {
+        if (!string.Equals(kv.Value.AgentId, agentId, StringComparison.OrdinalIgnoreCase)) {
+          long rem = Math.Max(0, (kv.Value.ExpiresAtMs - now) / 1000);
+          return string.Format(
+            "DISPLAY_LEASE_CONFLICT: display '{0}' is leased by '{1}' ({2}s remaining)", kv.Key, kv.Value.AgentId, rem);
+        }
+      }
+    } else {
+      LeaseInfo allLease;
+      if (_displayLeases.TryGetValue("all", out allLease) &&
+          !string.Equals(allLease.AgentId, agentId, StringComparison.OrdinalIgnoreCase)) {
+        long rem = Math.Max(0, (allLease.ExpiresAtMs - now) / 1000);
+        return string.Format(
+          "DISPLAY_LEASE_CONFLICT: display 'all' is leased by '{0}' ({1}s remaining)", allLease.AgentId, rem);
+      }
+    }
+    LeaseInfo cur;
+    if (_displayLeases.TryGetValue(displayKey, out cur) &&
+        !string.Equals(cur.AgentId, agentId, StringComparison.OrdinalIgnoreCase)) {
+      long rem = Math.Max(0, (cur.ExpiresAtMs - now) / 1000);
+      return string.Format(
+        "DISPLAY_LEASE_CONFLICT: display '{0}' is leased by '{1}' ({2}s remaining)", displayKey, cur.AgentId, rem);
+    }
+    return null;
+  }
+
+  static bool AgentHoldsDisplayLeaseLocked(string displayKey, string agentId) {
+    LeaseInfo cur;
+    if (_displayLeases.TryGetValue(displayKey, out cur) &&
+        string.Equals(cur.AgentId, agentId, StringComparison.OrdinalIgnoreCase)) {
+      return true;
+    }
+    if (_displayLeases.TryGetValue("all", out cur) &&
+        string.Equals(cur.AgentId, agentId, StringComparison.OrdinalIgnoreCase)) {
+      return true;
+    }
+    return false;
+  }
+
+  static bool HasEarlierConflictingWaiterLocked(LinkedListNode<DisplayLeaseWaiter> targetNode, string displayKey, string agentId) {
+    for (var n = _displayLeaseWaitQueue.First; n != null && n != targetNode; n = n.Next) {
+      if (DisplayKeysOverlap(n.Value.DisplayKey, displayKey) &&
+          !string.Equals(n.Value.AgentId, agentId, StringComparison.OrdinalIgnoreCase)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public static string AcquireDisplayLease(string displayKey, string agentId, int ttlSec) {
+    return AcquireDisplayLease(displayKey, agentId, ttlSec, 0, null, 5000);
+  }
+
+  public static string AcquireDisplayLease(string displayKey, string agentId, int ttlSec, int waitTimeoutMs, Action<string> onHeartbeat, int heartbeatIntervalMs) {
     if (string.IsNullOrWhiteSpace(displayKey)) throw new ArgumentException("displayKey required");
     if (string.IsNullOrWhiteSpace(agentId)) throw new ArgumentException("agentId required");
     if (ttlSec <= 0) ttlSec = 300;
     if (ttlSec > 3600) ttlSec = 3600;
-    long now = UserPreempt.NowMs();
+    if (waitTimeoutMs < 0) waitTimeoutMs = 0;
+
+    // Fast path: non-blocking check (default / backwards compatible)
+    if (waitTimeoutMs == 0) {
+      long now = UserPreempt.NowMs();
+      lock (_sync) {
+        PurgeExpiredLocked(now);
+        string conflict = FindDisplayLeaseConflictLocked(displayKey, agentId, now);
+        if (conflict != null) throw new InvalidOperationException(conflict);
+        bool isRenewal = AgentHoldsDisplayLeaseLocked(displayKey, agentId);
+        if (!isRenewal && HasEarlierConflictingWaiterLocked(null, displayKey, agentId)) {
+          throw new InvalidOperationException(string.Format(
+            "DISPLAY_LEASE_CONFLICT: display '{0}' has an earlier queued waiter", displayKey));
+        }
+        _displayLeases[displayKey] = new LeaseInfo { AgentId = agentId, ExpiresAtMs = now + (long)ttlSec * 1000L };
+        return string.Format("leased display={0} agent={1} ttl_sec={2}", displayKey, agentId, ttlSec);
+      }
+    }
+
+    // FIFO blocking wait path with abort/disconnect/timeout handling
+    UserPreempt.ThrowIfAborted();
+    UserPreempt.ThrowIfClientDisconnected();
+    long start = UserPreempt.NowMs();
+    long deadline = start + waitTimeoutMs;
+    long lastBeat = start;
+    var waiter = new DisplayLeaseWaiter { DisplayKey = displayKey, AgentId = agentId };
+    LinkedListNode<DisplayLeaseWaiter> node = null;
     lock (_sync) {
-      PurgeExpiredLocked(now);
-      if (string.Equals(displayKey, "all", StringComparison.OrdinalIgnoreCase)) {
-        foreach (var kv in _displayLeases) {
-          if (!string.Equals(kv.Value.AgentId, agentId, StringComparison.OrdinalIgnoreCase)) {
-            long rem = Math.Max(0, (kv.Value.ExpiresAtMs - now) / 1000);
-            throw new InvalidOperationException(string.Format(
-              "DISPLAY_LEASE_CONFLICT: display '{0}' is leased by '{1}' ({2}s remaining)", kv.Key, kv.Value.AgentId, rem));
+      PurgeExpiredLocked(start);
+      // Allow current holder to renew in place without deadlocking behind queued waiters
+      if (AgentHoldsDisplayLeaseLocked(displayKey, agentId) && FindDisplayLeaseConflictLocked(displayKey, agentId, start) == null) {
+        _displayLeases[displayKey] = new LeaseInfo { AgentId = agentId, ExpiresAtMs = start + (long)ttlSec * 1000L };
+        return string.Format("leased display={0} agent={1} ttl_sec={2}", displayKey, agentId, ttlSec);
+      }
+      node = _displayLeaseWaitQueue.AddLast(waiter);
+    }
+    try {
+      while (true) {
+        UserPreempt.ThrowIfAborted();
+        UserPreempt.ThrowIfClientDisconnected();
+        bool sendBeat = false;
+        lock (_sync) {
+          UserPreempt.ThrowIfAborted();
+          long now = UserPreempt.NowMs();
+          PurgeExpiredLocked(now);
+          string conflict = FindDisplayLeaseConflictLocked(displayKey, agentId, now);
+          bool blockedByEarlier = HasEarlierConflictingWaiterLocked(node, displayKey, agentId);
+          if (conflict == null && !blockedByEarlier) {
+            _displayLeaseWaitQueue.Remove(node);
+            node = null;
+            _displayLeases[displayKey] = new LeaseInfo { AgentId = agentId, ExpiresAtMs = now + (long)ttlSec * 1000L };
+            Monitor.PulseAll(_sync);
+            return string.Format("leased display={0} agent={1} ttl_sec={2}", displayKey, agentId, ttlSec);
+          }
+          long rem = deadline - now;
+          if (rem <= 0) {
+            string reason = conflict ?? string.Format("DISPLAY_LEASE_CONFLICT: display '{0}' has an earlier queued waiter", displayKey);
+            throw new TimeoutException("DISPLAY_LEASE_TIMEOUT: " + reason);
+          }
+          if (onHeartbeat != null && heartbeatIntervalMs > 0 && (now - lastBeat) >= heartbeatIntervalMs) {
+            lastBeat = now;
+            sendBeat = true;
+          } else {
+            long waitMs = Math.Min(100L, rem);
+            Monitor.Wait(_sync, (int)waitMs);
           }
         }
-      } else {
-        LeaseInfo allLease;
-        if (_displayLeases.TryGetValue("all", out allLease) &&
-            !string.Equals(allLease.AgentId, agentId, StringComparison.OrdinalIgnoreCase)) {
-          long rem = Math.Max(0, (allLease.ExpiresAtMs - now) / 1000);
-          throw new InvalidOperationException(string.Format(
-            "DISPLAY_LEASE_CONFLICT: display 'all' is leased by '{0}' ({1}s remaining)", allLease.AgentId, rem));
+        if (sendBeat) {
+          try { onHeartbeat("LEASE_WAIT"); } catch { }
         }
       }
-      LeaseInfo cur;
-      if (_displayLeases.TryGetValue(displayKey, out cur) &&
-          !string.Equals(cur.AgentId, agentId, StringComparison.OrdinalIgnoreCase)) {
-        long rem = Math.Max(0, (cur.ExpiresAtMs - now) / 1000);
-        throw new InvalidOperationException(string.Format(
-          "DISPLAY_LEASE_CONFLICT: display '{0}' is leased by '{1}' ({2}s remaining)", displayKey, cur.AgentId, rem));
+    } finally {
+      if (node != null) {
+        lock (_sync) {
+          if (node.List != null) _displayLeaseWaitQueue.Remove(node);
+          Monitor.PulseAll(_sync);
+        }
       }
-      _displayLeases[displayKey] = new LeaseInfo { AgentId = agentId, ExpiresAtMs = now + (long)ttlSec * 1000L };
-      return string.Format("leased display={0} agent={1} ttl_sec={2}", displayKey, agentId, ttlSec);
     }
   }
 
@@ -1258,6 +1381,7 @@ public static class DaemonScheduler {
         }
         foreach (var k in keys) { _displayLeases.Remove(k); removed++; }
       }
+      if (removed > 0) Monitor.PulseAll(_sync);
       return string.Format("released {0} display lease(s)", removed);
     }
   }

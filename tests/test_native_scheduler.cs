@@ -10,6 +10,16 @@ public class NativeSchedulerTestSuite {
   static int _passed = 0;
   static int _failed = 0;
 
+  static void WaitUntil(Func<bool> cond, int timeoutMs, string msg) {
+    long end = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + timeoutMs;
+    while (!cond()) {
+      if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= end) {
+        throw new Exception("WaitUntil timeout: " + msg);
+      }
+      Thread.Sleep(5);
+    }
+  }
+
   static void Assert(bool cond, string msg) {
     if (!cond) throw new Exception("ASSERT FAILED: " + msg);
   }
@@ -1133,6 +1143,159 @@ public class NativeSchedulerTestSuite {
       UserPreempt.NotifySyntheticCursorPosition(100, 100);
       Assert(UserPreempt.LastPhysicalMouseX == 2505 && UserPreempt.LastPhysicalMouseY == 501, "NotifySyntheticCursorPosition must not overwrite LastPhysicalMouse");
       Assert(UserPreempt.PhysicalMouseSeq == seqAfterReal, "NotifySyntheticCursorPosition must not alter PhysicalMouseSeq");
+    });
+
+    // Scenario 72: Display Lease FIFO wait hands off strictly in arrival order on release
+    RunScenario(72, "Display Lease FIFO wait hands off strictly in arrival order on release", delegate () {
+      DaemonScheduler.AcquireDisplayLease("display0", "agentA", 60);
+      var order = new List<string>();
+      var orderLock = new object();
+      var bDone = new ManualResetEventSlim(false);
+      var cDone = new ManualResetEventSlim(false);
+      var bReady = new ManualResetEventSlim(false);
+      var cReady = new ManualResetEventSlim(false);
+      string bRes = null, cRes = null;
+
+      var tB = new Thread(delegate () {
+        bReady.Set();
+        bRes = DaemonScheduler.AcquireDisplayLease("display0", "agentB", 60, 5000, null, 5000);
+        lock (orderLock) { order.Add("B"); }
+        bDone.Set();
+      });
+      var tC = new Thread(delegate () {
+        cReady.Set();
+        cRes = DaemonScheduler.AcquireDisplayLease("display0", "agentC", 60, 5000, null, 5000);
+        lock (orderLock) { order.Add("C"); }
+        cDone.Set();
+      });
+      tB.Start();
+      bReady.Wait(1000);
+      WaitUntil(delegate () { return DaemonScheduler.QueuedDisplayLeaseCount == 1; }, 1000, "B queued");
+      tC.Start();
+      cReady.Wait(1000);
+      WaitUntil(delegate () { return DaemonScheduler.QueuedDisplayLeaseCount == 2; }, 1000, "C queued");
+
+      // Release A -> B must acquire first, C stays queued
+      DaemonScheduler.ReleaseDisplayLease("agentA", "display0");
+      Assert(bDone.Wait(2000), "B should acquire after A releases");
+      Assert(bRes != null && bRes.StartsWith("leased display=display0 agent=agentB"), "B leased response: " + bRes);
+      Assert(!cDone.Wait(150), "C must not acquire while B holds lease");
+
+      // Release B -> C must acquire next
+      DaemonScheduler.ReleaseDisplayLease("agentB", "display0");
+      Assert(cDone.Wait(2000), "C should acquire after B releases");
+      Assert(cRes != null && cRes.StartsWith("leased display=display0 agent=agentC"), "C leased response: " + cRes);
+      Assert(DaemonScheduler.QueuedDisplayLeaseCount == 0, "queue must be empty");
+      Assert(order.Count == 2 && order[0] == "B" && order[1] == "C", "FIFO order violated: " + string.Join(",", order));
+    });
+
+    // Scenario 73: Disjoint display waiters do not block each other
+    RunScenario(73, "Display Lease FIFO wait does not block disjoint display requests", delegate () {
+      DaemonScheduler.AcquireDisplayLease("display0", "agentA", 60);
+      var bDone = new ManualResetEventSlim(false);
+      var tB = new Thread(delegate () {
+        DaemonScheduler.AcquireDisplayLease("display0", "agentB", 60, 5000, null, 5000);
+        bDone.Set();
+      });
+      tB.Start();
+      WaitUntil(delegate () { return DaemonScheduler.QueuedDisplayLeaseCount == 1; }, 1000, "B queued on display0");
+
+      // Disjoint display1 must succeed immediately even while B waits on display0
+      string rC = DaemonScheduler.AcquireDisplayLease("display1", "agentC", 60, 1000, null, 5000);
+      Assert(rC.StartsWith("leased display=display1 agent=agentC"), "C should acquire display1 immediately");
+      Assert(!bDone.IsSet, "B should still be waiting on display0");
+
+      DaemonScheduler.ReleaseDisplayLease("agentA", "display0");
+      Assert(bDone.Wait(2000), "B should acquire after A releases");
+    });
+
+    // Scenario 74: Display Lease wait timeout & TTL expiry wake waiter cleanly
+    RunScenario(74, "Display Lease wait timeout cleans up queue and TTL expiry wakes waiter", delegate () {
+      DaemonScheduler.AcquireDisplayLease("display0", "agentA", 60);
+      bool timedOut = false;
+      try {
+        DaemonScheduler.AcquireDisplayLease("display0", "agentB", 60, 150, null, 5000);
+      } catch (TimeoutException ex) {
+        timedOut = ex.Message.Contains("DISPLAY_LEASE_TIMEOUT");
+      }
+      Assert(timedOut, "wait should throw DISPLAY_LEASE_TIMEOUT");
+      Assert(DaemonScheduler.QueuedDisplayLeaseCount == 0, "timed-out waiter must be removed");
+
+      // Short TTL expiry wakes waiter automatically
+      DaemonScheduler.ReleaseDisplayLease("agentA", "display0");
+      DaemonScheduler.AcquireDisplayLease("display0", "agentA", 1);
+      string rC = DaemonScheduler.AcquireDisplayLease("display0", "agentC", 60, 3000, null, 5000);
+      Assert(rC.StartsWith("leased display=display0 agent=agentC"), "C should acquire after A TTL expires");
+    });
+
+    // Scenario 75: Emergency Abort wakes waiting Display Lease immediately and cleans queue
+    RunScenario(75, "Emergency Abort wakes waiting Display Lease with ABORTED_BY_USER", delegate () {
+      DaemonScheduler.AcquireDisplayLease("display0", "agentA", 60);
+      bool aborted = false;
+      var done = new ManualResetEventSlim(false);
+      var tB = new Thread(delegate () {
+        try {
+          DaemonScheduler.AcquireDisplayLease("display0", "agentB", 60, 5000, null, 5000);
+        } catch (OperationCanceledException ex) {
+          aborted = ex.Message.Contains("ABORTED_BY_USER");
+        } finally {
+          done.Set();
+        }
+      });
+      tB.Start();
+      WaitUntil(delegate () { return DaemonScheduler.QueuedDisplayLeaseCount == 1; }, 1000, "B queued");
+      UserPreempt.TriggerAbort("test abort");
+      DaemonScheduler.NotifyAllWaiters();
+      Assert(done.Wait(2000), "B should wake promptly on abort");
+      Assert(aborted, "B should receive ABORTED_BY_USER");
+      Assert(DaemonScheduler.QueuedDisplayLeaseCount == 0, "aborted waiter must be removed");
+      UserPreempt.ClearAbort();
+    });
+
+    // Scenario 76: Self-renewal bypasses queued waiters, fast-path cannot barge, and display=all prevents starvation
+    RunScenario(76, "Self-renewal avoids deadlock, non-blocking cannot barge, and display=all FIFO is fair", delegate () {
+      DaemonScheduler.AcquireDisplayLease("display0", "agentA", 60);
+      var bDone = new ManualResetEventSlim(false);
+      var cDone = new ManualResetEventSlim(false);
+      // B queues for 'all' behind A's display0 lease
+      var tB = new Thread(delegate () {
+        DaemonScheduler.AcquireDisplayLease("all", "agentB", 60, 5000, null, 5000);
+        bDone.Set();
+      });
+      tB.Start();
+      WaitUntil(delegate () { return DaemonScheduler.QueuedDisplayLeaseCount == 1; }, 1000, "B queued for all");
+
+      // A renewing display0 with WaitSec > 0 must NOT deadlock behind B
+      string rRenew = DaemonScheduler.AcquireDisplayLease("display0", "agentA", 120, 5000, null, 5000);
+      Assert(rRenew.StartsWith("leased display=display0 agent=agentA ttl_sec=120"), "A self-renewal with WaitSec must succeed immediately");
+      // A renewing with WaitSec == 0 must also succeed
+      string rRenew0 = DaemonScheduler.AcquireDisplayLease("display0", "agentA", 180);
+      Assert(rRenew0.StartsWith("leased display=display0 agent=agentA ttl_sec=180"), "A non-blocking self-renewal must succeed");
+
+      // Non-blocking caller D on display1 cannot barge ahead of queued 'all' waiter B
+      bool dBlocked = false;
+      try { DaemonScheduler.AcquireDisplayLease("display1", "agentD", 60); }
+      catch (InvalidOperationException ex) { dBlocked = ex.Message.Contains("earlier queued waiter"); }
+      Assert(dBlocked, "non-blocking D on display1 must not barge ahead of queued 'all' waiter B");
+
+      // C queuing for display1 must wait behind B('all') so B is not starved
+      var tC = new Thread(delegate () {
+        DaemonScheduler.AcquireDisplayLease("display1", "agentC", 60, 5000, null, 5000);
+        cDone.Set();
+      });
+      tC.Start();
+      WaitUntil(delegate () { return DaemonScheduler.QueuedDisplayLeaseCount == 2; }, 1000, "C queued behind B");
+      Assert(!cDone.Wait(150), "C on display1 must wait behind earlier 'all' waiter B");
+
+      // Release A -> B('all') acquires first, C stays queued
+      DaemonScheduler.ReleaseDisplayLease("agentA", "display0");
+      Assert(bDone.Wait(2000), "B('all') should acquire after A releases");
+      Assert(!cDone.Wait(150), "C must wait while B holds 'all'");
+
+      // Release B -> C acquires display1
+      DaemonScheduler.ReleaseDisplayLease("agentB", "all");
+      Assert(cDone.Wait(2000), "C should acquire display1 after B releases 'all'");
+      Assert(DaemonScheduler.QueuedDisplayLeaseCount == 0, "queue must be empty");
     });
 
     Console.WriteLine(string.Format("\nSUMMARY: {0} passed, {1} failed (total {2})", _passed, _failed, _passed + _failed));
