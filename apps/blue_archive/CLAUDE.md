@@ -104,7 +104,7 @@
 - 戰術大賽結果「確認」`1280,935`、「時間獎勵」`700,775`、「每日獎勵」`700,932`；商城免費包 `768,740` → 確認 `1528,1186`；大廳信箱 `2310,72`、商城 `268,460`、任務 `100,470`。
 - 子頁的 `2310,72` 是設定齒輪：獎勵遮罩沒關乾淨時會誤開選項，點信箱前先確認已在大廳。
 - 課程表遇羈絆升級會讓連續點擊錯位 → 每間都截圖確認再點下一間。
-- 兩服視窗疊在同一螢幕時：`activate` 可能回 `foreground=False`，確認 `True` 再點；lease 被占用時錯誤字串可能是 `DISPLAY_LEASE_DENIED` 或 `DISPLAY_LEASE_CONFLICT`，兩者都要重試。
+- 兩服視窗疊在同一螢幕時：申請 Display Lease 一律帶 `-WaitSec <n>`（例如 `__lease -Agent <id> -Display <disp> -TtlSec 90 -WaitSec 600`）交由 daemon 做 FIFO 排隊交棒，避免手動輪詢 `DISPLAY_LEASE_CONFLICT`；拿到 lease 後 `activate` 若回 `foreground=False`，確認 `True` 再點（若未持 lease 誤送寫入而收到 `DISPLAY_LEASE_DENIED`，先補申請 `__lease -WaitSec` 再執行）。
 
 ### 日服 PC 實測補充（1920×1080，2026-12-24 全程跑完；座標為 2560 基準）
 - **日服換日為台灣時間 03:00**：凌晨跑時先做會過期的（票券、任務、免費包、商店、スケジュール），再做カフェ與掃討。
