@@ -20,7 +20,15 @@ function Get-Extras([string]$srv) {
   $pref = Join-Path $SS_Root 'local\preference.md'
   if (-not (Test-Path $pref)) { return @() }
   $key = if ($srv -eq 'JP') { '日服' } else { '台服' }
-  foreach ($l in (Get-Content $pref -Encoding UTF8)) {
+  # preference.md may be a single file or point to other local\*.md files; follow those about this app.
+  $lines = @(Get-Content $pref -Encoding UTF8)
+  foreach ($m in [regex]::Matches(($lines -join "`n"), 'local[\\/]([^\s`"<>|*?]+\.md)')) {
+    $f = Join-Path $SS_Root "local\$($m.Groups[1].Value)"
+    if ($f -eq $pref -or -not (Test-Path $f)) { continue }
+    $sub = @(Get-Content $f -Encoding UTF8)
+    if (($sub -join "`n") -match 'apps[\\/]stella_sora') { $lines += $sub }
+  }
+  foreach ($l in $lines) {
     if ($l -match "^\s*[-*]?\s*$key(?:指定)?[：:]\s*(.+)$") {
       return @($Matches[1] -replace '\*', '' -split '[,、，]' | ForEach-Object { ($_ -replace '[（(].*$', '').Trim() } | Where-Object { $_ })
     }
